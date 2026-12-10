@@ -17,6 +17,7 @@ import android.os.Handler;
 import android.os.IBinder;
 
 import com.hchenpan.carplay.host.adb.AdbKeyManager;
+import com.hchenpan.carplay.host.audio.DualTrackScoManager;
 import com.hchenpan.carplay.host.adb.FastLoopbackScanner;
 import com.hchenpan.carplay.host.adb.ProcTcpReader;
 import com.hchenpan.carplay.host.adb.RawMdnsProbe;
@@ -929,6 +930,9 @@ public class HostService extends Service {
         }
     }
 
+    /** 4A-3 设备验收触发器（3-1~3-7 经 PC 通道 CMD:sco=start|stop 驱动；正式业务接线在 4A-4 MicMonitor） */
+    private DualTrackScoManager scoManager;
+
     /** PC hub 命令分发（与按钮同代码路径）；UI 类命令转发 MainActivity 钩子 */
     private void dispatchCommand(String cmd) {
         Diag.event("host", "dispatchCommand(cmd=" + cmd + ")");
@@ -959,7 +963,36 @@ public class HostService extends Service {
                 }
                 break;
             default:
+                if (cmd.startsWith("sco=")) {
+                    handleScoCommand(cmd.substring(4));
+                    break;
+                }
                 MainActivity.dispatchUiCommand(cmd); // pair/discover/keys
+        }
+    }
+
+    /** 4A-3 SCO 设备验收命令（sco=start / sco=stop；听感与 dumpsys 对照由验收规程执行） */
+    private void handleScoCommand(String action) {
+        if ("start".equals(action)) {
+            if (scoManager == null) {
+                scoManager = new DualTrackScoManager(getApplicationContext(),
+                        new DualTrackScoManager.Listener() {
+                            @Override
+                            public void onScoReady() {
+                                log("[SCO] 顶棚麦就绪（首声命中，8s deadline 取消）");
+                            }
+
+                            @Override
+                            public void onScoFallbackOrReleased(String reason) {
+                                log("[SCO] 回退/释放: " + reason);
+                            }
+                        });
+            }
+            scoManager.startSco();
+        } else if ("stop".equals(action)) {
+            if (scoManager != null) {
+                scoManager.releaseSco();
+            }
         }
     }
 
