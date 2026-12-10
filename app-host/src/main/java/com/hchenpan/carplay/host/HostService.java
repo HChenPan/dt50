@@ -2748,14 +2748,15 @@ public class HostService extends Service {
             killZombieServers();
             ServerLauncher sl = new ServerLauncher(adbClient);
             final ServerLauncher slFinal = sl;
-            sl.launch("127.0.0.1", RELAY_PORT, this::onServerLine, () -> {
+            boolean audioEnabled = prefs.getBoolean("audioEnabled", false); // 【4A-1】默认关——零回归
+            sl.launch("127.0.0.1", RELAY_PORT, audioEnabled, this::onServerLine, () -> {
                 if (launcher == slFinal) {
                     onServerExit();
                 }
             });
             launcher = sl;
             Diag.bp("STREAM.server拉起", "127.0.0.1:" + RELAY_PORT + " (P2P 回环) → Relay → "
-                    + fsmLastGoIp + ":27183");
+                    + fsmLastGoIp + ":27183" + (audioEnabled ? " +audio" : ""));
             Diag.event("server", "拉起下发 127.0.0.1:" + RELAY_PORT + " (P2P模式)");
             log("✓ P2P 模式拉起下发（server → 127.0.0.1:" + RELAY_PORT + " → 中继 → GO:27183）");
         } catch (Exception e) {

@@ -189,6 +189,10 @@ public class FloatService extends Service {
                 startForegroundService(new Intent(this, CarLinkService.class));
             } else if ("stopgo".equals(cmd)) {
                 stopService(new Intent(this, CarLinkService.class));
+            } else if ("audiodrop".equals(cmd)) {
+                // 【4A-1 调试钩子】强制断开音频链——验证 Q-I 降级隔离（视频画面必须不断）
+                Diag.bp("C-AUDIO.调试断链", "cmd=audiodrop → 关闭音频 socket（5s 后判死降级）");
+                stopAudioPlayer();
             }
         }
         return START_STICKY;
@@ -974,6 +978,65 @@ public class FloatService extends Service {
         acceptThread.start();
     }
 
+    // ──【4A-1 2026-12-10】音频链（自描述分类 + Q-I 降级隔离，doc/40 §三）──
+
+    private com.hchenpan.carplay.client.audio.OpusAudioPlayer audioPlayer;
+    private int pendingAudioCodecId = -1; // 分类 peek 消费的 codec id（移交播放器）
+
+    /**
+     * 自描述分类第二连接：server audio=true 时音频 socket 连接即写 4B codec id
+     *（'opus'=0x6f707573 或 00000000=捕获失败标记——Streamer.writeAudioHeader/
+     * writeDisableStream）；audio=false 时 control 服务端不主动发数 → 1.2s peek
+     * 超时 = control。scrcpy 客户端同款技巧，零协议变更（doc/40 §二）。
+     */
+    private boolean classifyAudio(Socket s) {
+        try {
+            s.setSoTimeout(1200);
+            java.io.InputStream in = s.getInputStream();
+            byte[] four = new byte[4];
+            int off = 0;
+            while (off < 4) {
+                int r = in.read(four, off, 4 - off);
+                if (r < 0) {
+                    return false; // EOF——按 control 处理（后续 meta 超时走会话重建）
+                }
+                off += r;
+            }
+            boolean isOpus = four[0] == 'o' && four[1] == 'p' && four[2] == 'u' && four[3] == 's';
+            boolean isDisabled = (four[0] | four[1] | four[2] | four[3]) == 0;
+            if (isOpus || isDisabled) {
+                pendingAudioCodecId = ((four[0] & 0xFF) << 24) | ((four[1] & 0xFF) << 16)
+                        | ((four[2] & 0xFF) << 8) | (four[3] & 0xFF);
+                return true;
+            }
+            // 极早到达的 control 数据（理论不发生）——按 control 且数据已消费，容忍
+            return false;
+        } catch (java.net.SocketTimeoutException e) {
+            return false; // 1.2s 无数据 = control
+        } catch (Exception e) {
+            Diag.bp("C-AUDIO.异常", "classifyAudio: " + e + " → 按 control 处理");
+            return false;
+        }
+    }
+
+    private void startAudioPlayer(Socket s) {
+        stopAudioPlayer();
+        // 【4A-2 Y-1】生产默认 ENFORCE 常驻，DT50 标定阈值 high=120ms / low=80ms（doc/47 §2.3）
+        audioPlayer = new com.hchenpan.carplay.client.audio.OpusAudioPlayer(s, pendingAudioCodecId,
+                com.hchenpan.carplay.client.audio.OpusAudioPlayer.DEFAULT_HIGH_MS,
+                com.hchenpan.carplay.client.audio.OpusAudioPlayer.DEFAULT_LOW_MS, true);
+        pendingAudioCodecId = -1;
+        audioPlayer.start();
+    }
+
+    private void stopAudioPlayer() {
+        com.hchenpan.carplay.client.audio.OpusAudioPlayer ap = audioPlayer;
+        audioPlayer = null;
+        if (ap != null) {
+            ap.stopPlayer();
+        }
+    }
+
     /** 单轮 accept 循环（由守护线程调用，异常抛回守护层重建） */
     private void runAcceptLoop() {
         {
@@ -1007,10 +1070,28 @@ public class FloatService extends Service {
                         // 流头 magic 校验在 VideoParser.readStreamMeta（已有）。
                         video.setSoTimeout(6_000); // T12d（专家确认 6s 安全）：编码器冷启动实测 <1.5s
                         ConnMgr.setVideoSocket(video);
-                        control = ss.accept();
+                        // 【4A-1】自描述分类第二连接（audio=true 时=音频，false 时=control）
+                        Socket second = ss.accept();
+                        second.setTcpNoDelay(true);
+                        second.setKeepAlive(true);
+                        bpStage = "分类第二连接（1.2s peek）";
+                        Diag.bp("C-STREAM.accept第二连接", second.getRemoteSocketAddress()
+                                + "（#" + ++bpAcceptSeq + "）");
+                        boolean audioHit = classifyAudio(second);
+                        if (audioHit) {
+                            Diag.bp("C-AUDIO.分类", "第二连接=音频 → 启动 OpusAudioPlayer（control 移交第三条）");
+                            startAudioPlayer(second);
+                            control = ss.accept();
+                            Diag.bp("C-STREAM.accept控制", String.valueOf(control.getRemoteSocketAddress())
+                                    + "（audio 会话第三条）");
+                            Diag.event("float", "accept: control 连接到达（audio 会话第三条）");
+                        } else {
+                            Diag.bp("C-STREAM.accept控制", second.getRemoteSocketAddress()
+                                    + "（peek 超时=control，audio=false）");
+                            Diag.event("float", "accept: control 连接到达（第二条，audio=false）");
+                            control = second;
+                        }
                         bpStage = "readStreamMeta";
-                        Diag.bp("C-STREAM.accept控制", String.valueOf(control.getRemoteSocketAddress()));
-                        Diag.event("float", "accept: control 连接到达 " + control.getRemoteSocketAddress());
                         control.setTcpNoDelay(true);
                         control.setKeepAlive(true);
                         ConnMgr.setControlSocket(control);
@@ -1043,6 +1124,7 @@ public class FloatService extends Service {
                         closeQuietly(video);
                         closeQuietly(control);
                         controlOut = null;
+                        stopAudioPlayer(); // 【4A-1】会话收尾连音频链
                         outbound.clear(); // 丢弃旧连接残留包（防重连瞬间幽灵点击）
                         notifyStatus("连接断开，等待重连", false);
                     } catch (Exception e) {
@@ -1054,6 +1136,7 @@ public class FloatService extends Service {
                         closeQuietly(video);
                         closeQuietly(control);
                         controlOut = null;
+                        stopAudioPlayer(); // 【4A-1】异常收尾连音频链
                         outbound.clear();
                         if (!serviceRunning) {
                             return;
@@ -1471,6 +1554,54 @@ public class FloatService extends Service {
     private void handlePcCommand(String cmd) {
         clog("[TRACE] PC 命令: " + cmd);
         mainHandler.post(() -> {
+            // ──【4A-2 水位线调试钩子】前缀命令（doc/47 §2.3：wm=observe|enforce / wm=<lowMs>:<highMs> / wm? / audiostall=<ms>）──
+            if (cmd.startsWith("wm=")) {
+                String arg = cmd.substring(3).trim();
+                if ("observe".equalsIgnoreCase(arg)) {
+                    if (audioPlayer != null) {
+                        audioPlayer.setEnforceMode(false);
+                    }
+                } else if ("enforce".equalsIgnoreCase(arg)) {
+                    if (audioPlayer != null) {
+                        audioPlayer.setEnforceMode(true);
+                    }
+                } else if (arg.contains(":")) {
+                    try {
+                        String[] parts = arg.split(":");
+                        int lowMs = Integer.parseInt(parts[0].trim());
+                        int highMs = Integer.parseInt(parts[1].trim());
+                        if (audioPlayer != null) {
+                            audioPlayer.updateThresholds(highMs, lowMs);
+                        }
+                    } catch (Exception e) {
+                        Diag.bp("C-AUDIO.阈值更新", "解析失败: " + cmd + " (" + e + ")");
+                    }
+                }
+                return;
+            }
+            if ("wm?".equals(cmd)) {
+                String snap = (audioPlayer != null)
+                        ? audioPlayer.queryWatermarkSnapshot() : "player=null";
+                Diag.bp("C-AUDIO.快照", snap);
+                return;
+            }
+            if (cmd.startsWith("audiostall=")) {
+                try {
+                    long stallMs = Long.parseLong(cmd.substring("audiostall=".length()).trim());
+                    if (audioPlayer != null) {
+                        audioPlayer.injectStallMs(stallMs);
+                        Diag.bp("C-AUDIO.注入停顿", "CMD 受理 stall=" + stallMs + "ms");
+                    }
+                } catch (Exception e) {
+                    Diag.bp("C-AUDIO.注入停顿", "解析失败: " + cmd + " (" + e + ")");
+                }
+                return;
+            }
+            // ──【方案B 对照实验 2026-12-10】goWatchdog 整轮暂停开关（丢包源定性，专家拍板）──
+            if (cmd.startsWith("recycle=")) {
+                CarLinkService.setGoWatchdogSuspended(cmd.endsWith("off"));
+                return;
+            }
             switch (cmd) {
                 case "dock":
                     doDock(nearestSide());
@@ -1485,6 +1616,11 @@ public class FloatService extends Service {
                 case "screen_on":
                     sendPowerInternal(true);
                     clog("PC: 亮屏");
+                    break;
+                case "audiodrop":
+                    // 【4A-1 调试钩子】强制断音频链——Q-I 降级隔离验证（视频画面必须不断）
+                    Diag.bp("C-AUDIO.调试断链", "PC 命令 audiodrop → 关闭音频 socket");
+                    stopAudioPlayer();
                     break;
                 case "auto_on":
                     if (!autoBlackout) {

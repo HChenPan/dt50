@@ -154,6 +154,11 @@ public final class Server {
                     audioRecorder = new AudioEncoder(audioCapture, audioStreamer, options.getAudioBitRate(), options.getAudioCodecOptions(),
                             options.getAudioEncoder());
                 }
+                if (options.getSendFrameMeta()) {
+                    // 【4A-1 Q-H 2026-12-10】音频心跳 2000ms（独立于视频 500ms）——空包头
+                    // pts=0/size=0，车机端 OpusAudioPlayer 跳过；非致命（Q-I 降级隔离）
+                    audioStreamer.startHeartbeat(2000, false);
+                }
                 asyncProcessors.add(audioRecorder);
             }
 

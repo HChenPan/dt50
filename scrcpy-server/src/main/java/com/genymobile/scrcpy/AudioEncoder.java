@@ -120,13 +120,28 @@ public final class AudioEncoder implements AsyncProcessor {
             try {
                 encode();
             } catch (ConfigurationException e) {
-                // Do not print stack trace, a user-friendly error-message has already been logged
-                fatalError = true;
+                // 【4A-1 Q-I 2026-12-10】音频配置失败（含 REMOTE_SUBMIX 被拒）→ 发 disable
+                // code 0（4 字节 0）→ 车机分类为音频后读 codecId=0 降级纯视频。非致命。
+                Ln.w("Audio capture unavailable: " + e.getMessage() + " —— video-only fallback");
+                try {
+                    streamer.writeDisableStream(false);
+                } catch (IOException ignored) {
+                }
             } catch (AudioCaptureForegroundException e) {
                 // Do not print stack trace, a user-friendly error-message has already been logged
+                // 【4A-1】补发 disable 标记供车机分类（v2.4 原生语义：音频被禁，继续纯视频）
+                try {
+                    streamer.writeDisableStream(false);
+                } catch (IOException ignored) {
+                }
             } catch (IOException e) {
-                Ln.e("Audio encoding error", e);
-                fatalError = true;
+                // 【4A-1 Q-I 2026-12-10】音频运行期失败（含 socket 写失败）→ 非致命：仅音频
+                // 链死亡，server 继续推视频（原 fatalError=true 会连坐视频——降级隔离红线）
+                Ln.e("Audio encoding error（Q-I：非致命，降级隔离）", e);
+                try {
+                    streamer.writeDisableStream(false);
+                } catch (IOException ignored) {
+                }
             } finally {
                 Ln.d("Audio encoder stopped");
                 listener.onTerminated(fatalError);

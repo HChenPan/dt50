@@ -126,9 +126,27 @@ public class CarLinkService extends Service {
         }
     };
     /** GO 群看门狗：10s 轮询，群丢失（client 离群/驱动拆除）自动重建（doc/13 3.2 群组常驻） */
+    private static volatile boolean goWatchdogSuspended;
+
+    /** 【方案B 对照实验 2026-12-10】goWatchdog 整轮暂停开关（CMD recycle=off|on，FloatService 分发）。
+     *  checkGroupAlive + stopBootstrapHotspot 均为 app 侧 WifiManager 调用，疑每 10s 震颤 MTK HAL
+     *  造成 p2p0 周期丢包（TCP RTO 退避 → 音频 ~10s 周期 1.5~2.5s 停顿+突发排空）。
+     *  暂停期间整轮跳过（群死亡不自动重建）——仅供 5 分钟对照实验窗使用。 */
+    static void setGoWatchdogSuspended(boolean suspended) {
+        if (goWatchdogSuspended != suspended) {
+            goWatchdogSuspended = suspended;
+            Diag.bp("C-LOH.实验开关", "goWatchdog "
+                    + (suspended ? "整轮暂停（方案B 实验窗，群死亡不自动重建）" : "恢复轮询"));
+        }
+    }
+
     private final Runnable goWatchdog = new Runnable() {
         @Override
         public void run() {
+            if (goWatchdogSuspended) {
+                main.postDelayed(this, 10_000);
+                return;
+            }
             // 跳板期间暂停群管理（2026-12-04）：watchdog 误判重建会轮换 GO IP 并闪断
             // GO 网络——手机侧 TCP 凭证连接与 specifier 入网全部被拆，跳板永远完不成
             // 【2026-12-09 死锁修复】跳过的前提=手机仍在跳板流程中（持续 hotspot_open 广播

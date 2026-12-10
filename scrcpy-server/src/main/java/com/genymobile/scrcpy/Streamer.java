@@ -95,6 +95,14 @@ public final class Streamer {
      * 出站断开（IOException）→ 静默退出线程：server 主流程会因 socket EOF 自行收尾。
      */
     public void startHeartbeat(long intervalMs) {
+        startHeartbeat(intervalMs, true);
+    }
+
+    /**
+     * 【4A-1 2026-12-10】fatal 语义（专家 Q-I 拍板）：视频心跳传 true（F-C：管线死亡即进程
+     * 死亡）；音频心跳传 false——音频 socket 死亡仅退出心跳线程，严禁连坐视频链。
+     */
+    public void startHeartbeat(long intervalMs, boolean fatal) {
         Thread t = new Thread(() -> {
             int failStreak = 0;
             while (true) {
@@ -114,6 +122,11 @@ public final class Streamer {
                     failStreak++;
                     Ln.w("心跳写失败 #" + failStreak + ": " + e.getMessage());
                     if (failStreak >= 3) {
+                        if (!fatal) {
+                            // 【Q-I 降级隔离】音频心跳死亡 → 仅退出线程，server 继续纯视频
+                            Ln.e("心跳连续 3 次写失败 → 心跳线程退出（Q-I：非致命流，降级隔离）");
+                            return;
+                        }
                         // 【F-C 2026-12-07】心跳线程死亡=socket 死亡=整条管线死亡 → 进程退出
                         //（原"仅线程退出"留下一台僵尸 server：主线程/编码器残余继续占资源，
                         //  车机侧表现为冻结且不触发重拉）

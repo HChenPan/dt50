@@ -242,6 +242,14 @@ public class MainActivity extends Activity {
     }
 
     private void applyExtras(Intent it) {
+        if (it != null && it.hasExtra("audioEnabled")) {
+            // 【4A-1 2026-12-10】音频通路开关（am start --ez audioEnabled true 注入）——
+            // 持久化 prefs，下次 server 拉起生效（doc/41 4A-1 开关默认关）
+            boolean on = it.getBooleanExtra("audioEnabled", false);
+            prefs.edit().putBoolean("audioEnabled", on).apply();
+            log(on ? "✓ 音频通路已开启（下次拉起生效）" : "音频通路已关闭");
+            Diag.event("host", "audioEnabled=" + on + "（am 注入）");
+        }
         if (it != null && it.getStringExtra("cmd") != null) {
             String ip = it.getStringExtra("ip");
             String cp = it.getStringExtra("connPort");

@@ -36,16 +36,24 @@ public final class ServerLauncher implements AutoCloseable {
         launch(receiverIp, com.hchenpan.carplay.common.Protocol.DATA_PORT, onLine, onExit);
     }
 
+    public void launch(String tunnelHost, int tunnelPort, LocalAdbClient.LineConsumer onLine, Runnable onExit) throws Exception {
+        launch(tunnelHost, tunnelPort, false, onLine, onExit);
+    }
+
     /** P2P 模式：tunnel 指向 LocalP2pRelay（127.0.0.1:relay），中继再 bindSocket 转发车机（R2 方案 A）。
      *  异常分类（2026-12-04 专家方案）：EOF/SocketException = ADB_SHELL_STREAM_EOF（adbd tcp 模式断流），
-     *  其余 = 启动失败——分类写入 lastFailure 供 monitor 上屏定位 */
-    public void launch(String tunnelHost, int tunnelPort, LocalAdbClient.LineConsumer onLine, Runnable onExit) throws Exception {
+     *  其余 = 启动失败——分类写入 lastFailure 供 monitor 上屏定位。
+     *  【4A-1 2026-12-10】audio=true → server 三 socket（video→audio→control，Opus 128k）；
+     *  车机端经自描述 peek 分类（doc/40 §二），默认 false 零回归。 */
+    public void launch(String tunnelHost, int tunnelPort, boolean audio, LocalAdbClient.LineConsumer onLine, Runnable onExit) throws Exception {
         Diag.event("server", "ServerLauncher.launch(tunnelHost=" + tunnelHost
-                + ", tunnelPort=" + tunnelPort + ")");
+                + ", tunnelPort=" + tunnelPort + ", audio=" + audio + ")");
         String resolve = "$(pm path " + PKG + " | grep base | head -n 1 | cut -d: -f2)";
         String cmd = "CLASSPATH=" + resolve + " app_process / " + com.hchenpan.carplay.common.Protocol.SERVER_CLASS
                 + " " + com.hchenpan.carplay.common.Protocol.SRV_VER
-                + " log_level=info max_size=1280 max_fps=60 video_bit_rate=6000000 audio=false"
+                + " log_level=info max_size=1280 max_fps=60 video_bit_rate=6000000"
+                + " audio=" + (audio ? "true" : "false")
+                + (audio ? " audio_codec=opus audio_bit_rate=128000" : "")
                 + " tunnel_host=" + tunnelHost + " tunnel_port=" + tunnelPort
                 + " tunnel_forward=true"
                 + " send_device_meta=false send_dummy_byte=false";

@@ -140,6 +140,12 @@ public final class LocalP2pRelay {
             }
             Diag.bp("RELAY.出站.connect", "id=" + id + " 成功 耗时=" + (System.currentTimeMillis() - c0)
                     + "ms local=" + to.getLocalSocketAddress());
+            // 【4A-2.5 2026-12-10 提前执行（专家拍板，doc/49 三、原计划 R6 后）】出站禁用 Nagle：
+            // 音频小包（200~800B）在 MTK p2p0 RTT 尖峰（实测 2~3s，doc/22 P20）下被 Nagle
+            // 扣停等 ACK，放大为 1.8~2.2s 超级突发（R2 冒烟实锤：视频满 MSS 不受 Nagle 约束
+            // F-A=0 流畅；音频 backlog 20ms~2.2s 锯齿、dropped 13/s、underrun 连续）。
+            // 禁用后小包直接入内核发送队列按窗口流水线发出。
+            to.setTcpNoDelay(true);
             // T7（2026-12-06）：出站 socket 内核级兜底——出向包 2s 无 ACK 即 ETIMEDOUT，
             // 拷贝线程随之退出 → finally 级联关闭双端（杜绝 Q-D 路由销毁后 FIN-WAIT-1
             // 挂死 13-30 分钟、车机半开连接收不到 EOF）
