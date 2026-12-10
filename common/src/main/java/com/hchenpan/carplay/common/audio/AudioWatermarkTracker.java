@@ -22,6 +22,10 @@ import java.util.Arrays;
  *     （推演：200ms 突发按「均值 ≤ 60ms 停」会丢到 0 欠载）。</li>
  * <li><b>播放头粒度守卫</b>：getPlaybackHeadPosition 按 HAL 周期（DT50 实测 1024 帧=21.3ms）台阶更新，
  *     读到的积压恒偏高 0~1 个台阶；下限守卫按「偏低一个台阶」取保守值，自动识别台阶宽度。</li>
+ * <li><b>饥饿逃逸（doc/49 2026-12-10 专家拍板）</b>：MTK HAL underrun 后播放头指针冻结（直到新写入
+ *     踢醒）。冻结期间「下限守卫放行 → 全部丢弃 → 零写入 → 播放头永不唤醒」会自锁成 100% 丢包
+ *     死锁态（实测 86s，Δdropped=Δpkts）。above 态下连续 {@link #MAX_STALLED_DECISIONS} 次决策
+ *     播放头未前进即强制放行喂包，靠写入重新踢动播放头。</li>
  * </ol>
  * 丢帧风暴时长上界：音频 socket 5s 判死 ⇒ 单次隐藏积压 ≤ ~5s（≈250 包），按微秒级/包丢弃，期间硬件缓冲下降 &lt;5ms。
  *
@@ -49,6 +53,8 @@ public final class AudioWatermarkTracker {
     public static final long DEFAULT_FRAMES_PER_PACKET = 960L;
     /** 播放头粒度先验：尚未观测到前进样本时按此保守取值（见 {@link #getHeadQuantumFrames}） */
     public static final long DEFAULT_HEAD_QUANTUM_FRAMES = 1024L;
+    /** 饥饿逃逸阈值：above 态下播放头连续 N 次决策未前进，判定 HAL 饥饿冻结（doc/49 2026-12-10 专家拍板） */
+    public static final int MAX_STALLED_DECISIONS = 3;
 
     private static final long UINT32_MASK = 0xFFFFFFFFL;
     private static final long UINT32_RANGE = 0x1_0000_0000L;
@@ -76,6 +82,7 @@ public final class AudioWatermarkTracker {
     private int sampleCount;
     private int sampleIndex;
     private volatile boolean above;
+    int stalledDecisionCount; // 播放头连续未前进的账本调用计数（饥饿逃逸判据；音频线程单写，包级可见供单测断言）
 
     private volatile long lastBacklogFrames;
     private volatile long lastWindowMinFrames;
@@ -126,6 +133,7 @@ public final class AudioWatermarkTracker {
         headWrapOffset = 0;
         headSeen = false;
         headQuantum = -1;
+        stalledDecisionCount = 0;
         Arrays.fill(samples, 0L);
         sampleCount = 0;
         sampleIndex = 0;
@@ -169,7 +177,8 @@ public final class AudioWatermarkTracker {
         }
     }
 
-    /** 追帧丢弃一个包（跳过解码），或 feed 解码器失败导致该包丢失。 */
+    /** 追帧丢弃一个包（跳过解码）。【W-11 修订 2026-12-10】喂码器输入槽满不再丢包（调用方回队重试，
+     *  包未离开管线），本接口仅记真实追帧丢弃。 */
     public void onDropped(long frames) {
         if (frames > 0) {
             droppedFrames += frames;
@@ -211,6 +220,12 @@ public final class AudioWatermarkTracker {
             }
         } else if (sampleCount >= window && winMin > highFrames) {
             above = true;  // 触发（滞回上沿；样本未满不触发）
+        }
+        // 饥饿逃逸（doc/49 2026-12-10 专家拍板）：above=true 且播放头连续 3 次决策未前进 = HAL 饥饿冻结
+        //（MTK underrun 后播放头指针停走，直到新写入踢醒）。强制放行喂包重新踢动播放头，打破
+        //「守卫放行 → 全部丢弃 → 零写入 → 播放头永不唤醒」的死锁循环（2026-12-10 实测 86s 100% 丢包态）。
+        if (above && stalledDecisionCount >= MAX_STALLED_DECISIONS) {
+            return false;
         }
         // 下限守卫：丢掉本包后积压仍须 ≥ LOW（按播放头粒度取保守值）
         return above && backlog - effectiveHeadQuantum() - fpp >= lowFrames;
@@ -354,6 +369,13 @@ public final class AudioWatermarkTracker {
             lastRawHeadPos = unsigned;
             headWrapOffset = -unsigned; // 首见定基：绝对 head 值不参与判定
             return 0;
+        }
+        // 饥饿逃逸判据（doc/49 2026-12-10 专家拍板）：raw 播放头与上次账本调用相同 = 冻结计数 +1；
+        // 任何前进/回绕/复位（raw 值变化）都视为 HAL 恢复，清零。首见定基点不计。
+        if (unsigned == lastRawHeadPos) {
+            stalledDecisionCount++;
+        } else {
+            stalledDecisionCount = 0;
         }
         if (unsigned < lastRawHeadPos) {
             long back = lastRawHeadPos - unsigned;

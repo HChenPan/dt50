@@ -321,14 +321,21 @@ public class AudioWatermarkTrackerTest {
         }
         p.tick(251); // 5s 链路停顿后的突发（音频 socket 判死上限）
         int ticks = 0;
-        while (t.getBacklogUs() >= 80_000 && ticks < 14) {
+        while (t.getBacklogUs() >= 80_000 && ticks < 100) {
             p.tick(1);
             ticks++;
         }
-        assertTrue("5s 突发应在十余 tick 内回落到静息带，实际 ticks=" + ticks + " backlog=" + t.getBacklogUs(),
+        System.out.println("[probe] stall5s ticks=" + ticks + " backlog=" + t.getBacklogUs()
+                + " dropped=" + t.getDroppedFrames() / F + " underruns=" + p.underruns
+                + " minVisible=" + p.minVisible);
+        assertTrue("5s 突发应在饥饿逃逸写节拍（实测 ~2.9×实时 ≈ 86 tick）下回落到静息带，实际 ticks="
+                        + ticks + " backlog=" + t.getBacklogUs(),
                 t.getBacklogUs() < 80_000);
         long dropped = t.getDroppedFrames();
-        assertTrue("丢弃量应≈250 包，实际 " + dropped / F, dropped >= 246 * F && dropped <= 254 * F);
+        // 逃逸把追赶节拍从 µs 级倾倒改为「3 丢 1 喂」写节拍；CAP 本就近满，净吸收量极小，
+        // 总丢弃量与旧语义基本一致（实测 248/250 包），仅清除时长从瞬时变为 ~2.9× 实时。
+        assertTrue("丢弃量应≈突发量（逃逸节拍下实测 248 包），实际 " + dropped / F + " 包",
+                dropped >= 240 * F && dropped <= 254 * F);
         assertEquals(0, p.underruns);
         assertTrue(p.minVisible >= LOW - F);
     }
@@ -472,10 +479,13 @@ public class AudioWatermarkTrackerTest {
         assertFalse(t.shouldDrop(0, F)); // 首样本积压低
         t.onFramesWritten(F, 0);
         int done = 1; // 已决策次数（第 1 次在上方，积压 960）
-        // 每决策积压 +960：第 13 次决策时窗口(10 样本)=960×4..960×13，最小值首次 > 60ms
+        long head = 0;
+        // 每决策积压 +~960：第 13 次决策时窗口(10 样本)=960×4..960×13，最小值首次 > 60ms。
+        // 播放头每决策微进 1 帧：积压仍持续上涨，但不构成"冻结"（饥饿逃逸不介入本用例语义）。
         while (done < 13) {
             t.onPacketRead(F);
-            boolean drop = t.shouldDrop(0, F); // 播放头不走：每包都进账，积压持续上升
+            boolean drop = t.shouldDrop((int) head, F);
+            head += 1;
             done++;
             if (done < 13) {
                 assertFalse("低样本未滑出窗口前不得触发 (decision#" + done + ")", drop);
@@ -483,7 +493,7 @@ public class AudioWatermarkTrackerTest {
                 assertTrue("窗口全部样本超线才触发 (decision#" + done + ")", drop);
             }
             if (!drop) {
-                t.onFramesWritten(F, 0);
+                t.onFramesWritten(F, (int) head);
             } else {
                 t.onDropped(F);
             }
@@ -635,5 +645,80 @@ public class AudioWatermarkTrackerTest {
         }
         assertEquals(5760, t2.getWindowMinFrames());
         assertEquals(120, t2.getWindowMinUs() / 1000);
+    }
+
+    // ───────────────────────── 饥饿逃逸（doc/49 2026-12-10 专家拍板） ─────────────────────────
+
+    @Test
+    public void starvationEscape_frozenHeadWithAboveTrue_forcesPassAfterThresholdToKickHead() {
+        // 死锁复盘（2026-12-10 实测 86s）：MTK HAL underrun 后播放头冻结，账本恰好卡在
+        // backlog ≥ low + quantum + fpp（180 − 9.3 − 20 = 150.7 ≥ 150，余量 0.7ms）→ 守卫无限放行
+        // 丢弃 → Δdropped == Δpkts（100% 丢包）→ 零写入 → 播放头永不唤醒。
+        // 逃逸语义：冻结计数达 3 后强制放行，靠写入踢动播放头；播放头恢复前进后自动恢复正常追帧。
+        AudioWatermarkTracker t = AudioWatermarkTracker.fromMillis(120, 80, 10);
+
+        // 阶段一：head 正常前进（每决策 +960F），积压锁步恒 9600F = 200ms → 窗口填满后进入 above 态
+        t.onPacketRead(10 * F); // 预置 10 包积压
+        boolean firstDrop = false;
+        for (int i = 0; i < 11; i++) {
+            t.onPacketRead(F); // 与播放头锁步补给，积压恒定
+            boolean drop = t.shouldDrop(i * (int) F, F);
+            if (drop) {
+                t.onDropped(F);
+                firstDrop = true; // 决策 11：窗口全样本 200ms > 120ms 触发线 → 正常追帧开始
+            } else {
+                t.onFramesWritten(F, i * (int) F);
+            }
+        }
+        assertTrue("窗口填满且全样本超线应进入追帧态", t.isAboveWatermark());
+        assertTrue("head 前进期间守卫正常丢弃（逃逸不介入）", firstDrop);
+        assertEquals("head 每次决策都前进，冻结计数应已清零", 0, t.stalledDecisionCount);
+
+        // 阶段二：head 冻结在 10*F（模拟 HAL 饥饿停走），包持续到达
+        long frozenHead = 10 * F;
+        t.onPacketRead(F);
+        assertTrue("冻结第 1 次：计数 1 < 3，守卫仍正常丢弃", t.shouldDrop(frozenHead, F));
+        t.onDropped(F);
+        t.onPacketRead(F);
+        assertTrue("冻结第 2 次：计数 2 < 3，守卫仍正常丢弃", t.shouldDrop(frozenHead, F));
+        t.onDropped(F);
+
+        t.onPacketRead(F);
+        assertFalse("冻结第 3 次：计数达阈值，强制放行喂包踢播放头", t.shouldDrop(frozenHead, F));
+        t.onFramesWritten(F, frozenHead); // 调用方契约：放行 = 喂码器 + 写 AudioTrack
+        t.onPacketRead(F);
+        assertFalse("播放头仍未被踢动（写入后量子未到期）：逃逸持续放行", t.shouldDrop(frozenHead, F));
+        t.onFramesWritten(F, frozenHead);
+
+        // 阶段三：播放头恢复前进 → 冻结计数清零 → 自动恢复正常追帧
+        t.onPacketRead(F);
+        assertTrue("播放头恢复前进后应回到正常守卫逻辑", t.shouldDrop(frozenHead + F, F));
+        t.onDropped(F);
+        assertTrue("全程保持追帧态（逃逸只放行单包，不清追帧状态）", t.isAboveWatermark());
+    }
+
+    @Test
+    public void starvationEscape_headAdvancingOrBelowState_neverEngages() {
+        // 边界：①head 前进时计数恒清零；②above=false 时即使 head 冻结也不放行路径变化
+        //（above=false 本就返回 false，但冻结计数不得残留到下次 above 态误触发——由清零语义保证）
+        AudioWatermarkTracker t = AudioWatermarkTracker.fromMillis(120, 80, 10);
+        t.onPacketRead(10 * F);
+        for (int i = 0; i < 11; i++) {
+            t.onPacketRead(F);
+            if (t.shouldDrop(i * (int) F, F)) {
+                t.onDropped(F);
+            } else {
+                t.onFramesWritten(F, i * (int) F);
+            }
+        }
+        assertTrue(t.isAboveWatermark());
+        // 播放头恢复前进：计数清零，守卫立即恢复（不再放行）
+        t.onPacketRead(F);
+        assertTrue("head 恢复前进的第一包就应恢复守卫丢弃", t.shouldDrop(10 * F + 1, F));
+        t.onDropped(F);
+
+        // reset 清零：重建管道后冻结计数不得残留
+        t.reset();
+        assertEquals(0, t.stalledDecisionCount);
     }
 }

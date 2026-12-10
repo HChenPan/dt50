@@ -108,6 +108,11 @@ public final class OpusAudioPlayer {
     private long configSeen = 0L;
     private int lastUnderrunCount = 0;
     private long lastPtsUs = -1L; // pts 跳变探针（-1 = 未初始化）
+    private int nonZeroDeltaLogs = 0; // 逐包校准留痕限流（前 10 条）
+    private final MediaCodec.BufferInfo drainInfo = new MediaCodec.BufferInfo(); // 复用，免热路径分配
+    private int feedFailStreak = 0; // 连续喂入失败轮数（防空转 + codec 死亡熔断）
+    private long firstPtsUs = -1L;    // pts 速率基线（server 采集钟）
+    private long ptsRateWallStartMs = 0L; // pts 速率的墙钟起点
 
     /**
      * @param socket         已连接的音频 Socket
@@ -195,6 +200,9 @@ public final class OpusAudioPlayer {
 
     private void runLoop() {
         try {
+            // 【2026-12-10 专家批】音频线程最高调度优先级——视频解码/网络线程不得抢占时间片
+            android.os.Process.setThreadPriority(
+                    android.os.Process.THREAD_PRIORITY_URGENT_AUDIO);
             socket.setSoTimeout(SO_TIMEOUT_MS);
             DataInputStream dis = new DataInputStream(
                     new BufferedInputStream(socket.getInputStream(), 16 * 1024));
@@ -225,6 +233,11 @@ public final class OpusAudioPlayer {
                     Diag.bp(TAG + ".注入停顿", "stall=" + stall + "ms");
                     Thread.sleep(stall);
                 }
+
+                // 【2026-12-10 非阻塞背压管线（W-11 修订，专家批）】步骤 0：先排空已就绪
+                // 输出帧腾出解码器输入槽——喂入不再被"先塞输入再等 10ms 输出"的回合制
+                // 空等卡住吞吐（实测该模式吞吐仅 46.9 pkt/s < 到包 49.88 pkt/s）。
+                drainOutput(0);
 
                 // 步骤 1：slurp——抽干用户态缓冲 + 内核 Recv-Q 中已到达的完整包（隐藏积压入账）
                 slurpAvailablePackets(dis);
@@ -260,8 +273,38 @@ public final class OpusAudioPlayer {
                     continue;
                 }
 
-                // 步骤 4：解码 + 零拷贝写入 AudioTrack（HAL 节拍器）
-                decodeAndPlay(pkt);
+                // 步骤 4：非阻塞喂入（W-11 修订 2026-12-10 专家批）：输入槽满 ≠ 丢包——
+                // 包仍在 packetQueue 未丢失，回队头重试；账本已在 onPacketRead 记过，
+                // 不重复记也不记 onDropped（原 W-11 直接丢包造成 17% 人为内容空洞）。
+                int inIndex;
+                try {
+                    inIndex = codec.dequeueInputBuffer(1000);
+                } catch (Exception e) {
+                    Diag.bp(TAG + ".异常", "dequeueInputBuffer: " + e);
+                    packetQueue.addFirst(pkt);
+                    drainOutput(2000);
+                    continue;
+                }
+                if (inIndex < 0) {
+                    packetQueue.addFirst(pkt);
+                    // 防空转（专家提示）：2ms 短阻塞等解码器吐帧——既不 100% 忙等，
+                    // 又在解码器一吐出数据瞬间立刻唤醒推进管线，零额外延迟。
+                    drainOutput(2000);
+                    if (++feedFailStreak > 250) {
+                        throw new IllegalStateException("解码器输入槽持续 " + feedFailStreak
+                                + " 轮无空闲且无输出（疑似 codec 死亡）");
+                    }
+                    continue;
+                }
+                feedFailStreak = 0;
+                ByteBuffer inBuf = codec.getInputBuffer(inIndex);
+                if (inBuf == null) {
+                    packetQueue.addFirst(pkt);
+                    continue;
+                }
+                inBuf.clear();
+                inBuf.put(pkt.payload);
+                codec.queueInputBuffer(inIndex, 0, pkt.payload.length, pkt.pts, 0);
                 maybeLogStats();
             }
         } catch (EOFException e) {
@@ -326,58 +369,60 @@ public final class OpusAudioPlayer {
             }
         }
         lastPtsUs = ptsAndFlags;
+        if (firstPtsUs < 0) {
+            firstPtsUs = ptsAndFlags;
+            ptsRateWallStartMs = System.currentTimeMillis();
+        }
         tracker.onPacketRead(DEFAULT_FRAME_SAMPLES); // W-1/M4：统一按 960 记账，首输出自校准
         return new AudioPacket(ptsAndFlags, payload, DEFAULT_FRAME_SAMPLES);
     }
 
-    private void decodeAndPlay(AudioPacket pkt) {
-        int inIndex;
-        try {
-            inIndex = codec.dequeueInputBuffer(10_000); // 10ms
-        } catch (Exception e) {
-            Diag.bp(TAG + ".异常", "dequeueInputBuffer: " + e);
-            return;
-        }
-        if (inIndex < 0) {
-            // W-11：输入缓冲满 → 静默丢包必须记账，维持帧守恒闭环
-            tracker.onDropped(pkt.expectedFrames);
-            return;
-        }
-        ByteBuffer inBuf = codec.getInputBuffer(inIndex);
-        if (inBuf != null) {
-            inBuf.clear();
-            inBuf.put(pkt.payload);
-            codec.queueInputBuffer(inIndex, 0, pkt.payload.length, pkt.pts, 0);
-        }
-
-        MediaCodec.BufferInfo info = new MediaCodec.BufferInfo();
-        int outIndex;
-        try {
-            outIndex = codec.dequeueOutputBuffer(info, 10_000);
-        } catch (Exception e) {
-            Diag.bp(TAG + ".异常", "dequeueOutputBuffer: " + e);
-            return;
-        }
-        while (outIndex >= 0) {
+    /**
+     * 排空解码器输出并零拷贝写入 AudioTrack（HAL 节拍器）。
+     * 首次按调用方超时等待，后续一律 0 超时纯排空；含 M4 首帧留痕与逐包校准。
+     */
+    private void drainOutput(long timeoutUs) {
+        MediaCodec.BufferInfo info = drainInfo;
+        long wait = timeoutUs;
+        while (true) {
+            int outIndex;
+            try {
+                outIndex = codec.dequeueOutputBuffer(info, wait);
+            } catch (Exception e) {
+                Diag.bp(TAG + ".异常", "dequeueOutputBuffer: " + e);
+                return;
+            }
+            wait = 0;
+            if (outIndex < 0) {
+                if (outIndex == MediaCodec.INFO_OUTPUT_FORMAT_CHANGED) {
+                    continue;
+                }
+                return; // INFO_TRY_AGAIN_LATER：暂无更多输出
+            }
             ByteBuffer outBuf = codec.getOutputBuffer(outIndex);
             if (outBuf != null && info.size > 0) {
                 outBuf.position(info.offset);
                 outBuf.limit(info.offset + info.size);
                 int pcmFrames = info.size / BYTES_PER_FRAME;
 
-                // M4/Y-3：首输出无条件留痕；仅实际 < 960（发生 pre-skip 裁剪）时校准账本
+                // M4/Y-3：首输出无条件留痕；逐包校准（实测 MTK 每包输出恰 960F 除首包 648，
+                // 校准通常为 0 动作；若未来出现非 960 输出自动入账，防幻影累积重演）
                 if (!firstOutputCalibrated) {
                     firstOutputCalibrated = true;
-                    if (pcmFrames > 0 && pcmFrames < DEFAULT_FRAME_SAMPLES) {
-                        int delta = pcmFrames - DEFAULT_FRAME_SAMPLES;
-                        tracker.adjustReceivedFrames(delta);
-                        Diag.bp(TAG + ".首帧自校准", "actualFrames=" + pcmFrames + " delta=" + delta);
-                    } else {
-                        Diag.bp(TAG + ".首帧自校准", "actualFrames=" + pcmFrames + "（无裁剪，账本保持 960）");
+                    Diag.bp(TAG + ".首帧自校准", "actualFrames=" + pcmFrames + " delta="
+                            + (pcmFrames - DEFAULT_FRAME_SAMPLES));
+                }
+                int delta = pcmFrames - DEFAULT_FRAME_SAMPLES;
+                if (delta != 0) {
+                    tracker.adjustReceivedFrames(delta);
+                    if (nonZeroDeltaLogs < 10) {
+                        nonZeroDeltaLogs++;
+                        Diag.bp(TAG + ".逐包校准", "第" + mediaPkts + "包输出 " + pcmFrames
+                                + "F（delta=" + delta + "）累计校准中");
                     }
                 }
 
-                // 零拷贝阻塞写（HAL 节拍器）
+                // 零拷贝阻塞写（HAL 节拍器：缓冲满时自然阻塞，为整条管线定速）
                 int writtenBytes = audioTrack.write(outBuf, info.size, AudioTrack.WRITE_BLOCKING);
                 if (writtenBytes > 0) {
                     tracker.onFramesWritten(writtenBytes / BYTES_PER_FRAME,
@@ -385,12 +430,6 @@ public final class OpusAudioPlayer {
                 }
             }
             codec.releaseOutputBuffer(outIndex, false);
-            try {
-                outIndex = codec.dequeueOutputBuffer(info, 0);
-            } catch (Exception e) {
-                Diag.bp(TAG + ".异常", "dequeueOutputBuffer(0): " + e);
-                return;
-            }
         }
     }
 
@@ -454,11 +493,25 @@ public final class OpusAudioPlayer {
                 + " q=" + packetQueue.size()
                 + " dropped=" + tracker.getDroppedPacketsCount()
                 + " underrunΔ=" + underrunDelta
-                + " quantum=" + tracker.getHeadQuantumFrames() + "F");
+                + " quantum=" + tracker.getHeadQuantumFrames() + "F"
+                + " pkts=" + mediaPkts + " ptsRate=" + ptsRatePerSec());
     }
 
     private static String framesToMs(long frames) {
         return String.valueOf(frames * 1000L / SAMPLE_RATE);
+    }
+
+    /** server 采集钟速率（pts 增量 / 墙钟增量，1.000=实时）。>1.02 = 手机侧超产，<0.98 = 欠产。 */
+    private String ptsRatePerSec() {
+        if (firstPtsUs < 0 || lastPtsUs <= firstPtsUs) {
+            return "n/a";
+        }
+        long wall = System.currentTimeMillis() - ptsRateWallStartMs;
+        if (wall < 1000) {
+            return "n/a";
+        }
+        long ptsSpanMs = (lastPtsUs - firstPtsUs) / 1000L;
+        return String.format(java.util.Locale.US, "%.3f", (double) ptsSpanMs / wall);
     }
 
     private void releaseResources() {
