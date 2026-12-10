@@ -971,29 +971,40 @@ public class HostService extends Service {
         }
     }
 
-    /** 4A-3 SCO 设备验收命令（sco=start / sco=stop；听感与 dumpsys 对照由验收规程执行） */
+    /** 4A-3 SCO 设备验收命令（sco=start / sco=stop / sco=thresh=<n>；听感与 dumpsys 对照由验收规程执行） */
     private void handleScoCommand(String action) {
-        if ("start".equals(action)) {
-            if (scoManager == null) {
-                scoManager = new DualTrackScoManager(getApplicationContext(),
-                        new DualTrackScoManager.Listener() {
-                            @Override
-                            public void onScoReady() {
-                                log("[SCO] 顶棚麦就绪（首声命中，8s deadline 取消）");
-                            }
-
-                            @Override
-                            public void onScoFallbackOrReleased(String reason) {
-                                log("[SCO] 回退/释放: " + reason);
-                            }
-                        });
+        if (action.startsWith("thresh=")) { // 3-5 校准：允许 start 前预设阈值
+            try {
+                ensureScoManager().setEnergyThreshold(Integer.parseInt(action.substring(7)));
+            } catch (NumberFormatException e) {
+                log("[SCO] thresh 参数非法: " + action);
             }
-            scoManager.startSco();
+        } else if ("start".equals(action)) {
+            ensureScoManager().startSco();
         } else if ("stop".equals(action)) {
             if (scoManager != null) {
                 scoManager.releaseSco();
             }
         }
+    }
+
+    /** 惰性构造（start/thresh 共用；正式业务接线在 4A-4 MicMonitor）。 */
+    private DualTrackScoManager ensureScoManager() {
+        if (scoManager == null) {
+            scoManager = new DualTrackScoManager(getApplicationContext(),
+                    new DualTrackScoManager.Listener() {
+                        @Override
+                        public void onScoReady() {
+                            log("[SCO] 顶棚麦就绪（首声命中，8s deadline 取消）");
+                        }
+
+                        @Override
+                        public void onScoFallbackOrReleased(String reason) {
+                            log("[SCO] 回退/释放: " + reason);
+                        }
+                    });
+        }
+        return scoManager;
     }
 
     // ── 状态机（从 MainActivity 原样迁移；输入源改为 prefs）──

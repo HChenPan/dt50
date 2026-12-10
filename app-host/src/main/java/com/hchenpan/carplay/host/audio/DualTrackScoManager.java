@@ -78,7 +78,9 @@ public final class DualTrackScoManager {
     private BroadcastReceiver scoReceiver;          // API30 轨
     private AudioManager.OnCommunicationDeviceChangedListener commListener; // API31 轨
     private Runnable pendingApi31Timeout;
+    private Runnable pendingScoConnectTimeout; // API30 轨建立超时（6s，sticky 初始广播不判死）
     private Runnable pendingDeadline;
+    private int sessionGen; // 会话代数：作废延迟执行的旧探针（控制线程单写）
 
     public DualTrackScoManager(Context context, Listener listener) {
         this.context = context.getApplicationContext();
@@ -94,6 +96,15 @@ public final class DualTrackScoManager {
             public void onScoFallbackOrReleased(String reason) {
                 Diag.bp("H-SCO.回退/释放", "reason=" + reason);
                 teardownAndroidSide(); // 回退/释放语义 = SCO 资源全量清理（幂等）
+                // 3-4 铁证：回退后录音路由应 = BUILTIN_MIC(15)。stopBluetoothSco→AudioPolicy
+                // 重路由为异步 IPC（基带 eSCO 断开 + 策略重路由需 500ms~1.5s），立即 probe 会读到
+                // 残余 BLUETOOTH_SCO(7) 假象（2026-12-11 批次 1 实证）→ 延迟 2s 取真实路由（专家拍板）。
+                final int gen = sessionGen;
+                control.postDelayed(() -> {
+                    if (gen == sessionGen) { // 2s 内开了新会话则作废旧探针，避免干扰新会话录音
+                        probePostFallbackRoute();
+                    }
+                }, 2000L);
                 DualTrackScoManager.this.listener.onScoFallbackOrReleased(reason);
             }
         });
@@ -132,9 +143,18 @@ public final class DualTrackScoManager {
         return controller.getState() + (controller.hasDetectedValidAudio() ? "/已命中" : "");
     }
 
+    /** 3-5 校准入口（CMD:sco=thresh=&lt;n&gt;；专家批次 2 观察值 600，定版后人声区间回填 doc/41 §五，4B 实车可再调）。 */
+    public void setEnergyThreshold(int threshold) {
+        control.post(() -> {
+            controller.setEnergyThreshold(threshold);
+            Diag.bp("H-SCO.阈值", "energyThreshold=" + threshold);
+        });
+    }
+
     // ── 启动轨道 ──
 
     private void doStart() {
+        sessionGen++; // 新会话代数：作废上一会话的延迟探针
         audioManager = (AudioManager) context.getSystemService(Context.AUDIO_SERVICE);
         if (!controller.start()) {
             Diag.bp("H-SCO.状态不匹配", "start 被状态机拒绝");
@@ -172,8 +192,38 @@ public final class DualTrackScoManager {
         if (scoState == AudioManager.SCO_AUDIO_STATE_CONNECTED) {
             handleScoConnected("API30广播");
         } else if (scoState == AudioManager.SCO_AUDIO_STATE_DISCONNECTED) {
-            // 请求被拒或链路中断——非活动态由状态机自行忽略
-            controller.onScoDisconnected();
+            // 注册广播后系统立即回发当前 SCO 态（sticky 初始通知）：CONNECTING 期收到的
+            // DISCONNECTED = "尚未建立"，严禁当断链杀会话（否则 startBluetoothSco 后 4ms 被
+            // 误杀——2026-12-11 3-1 首测实证）。仅 WARMING/LISTENING/READY（确有连接可丢）才回退。
+            ScoSessionController.State st = controller.getState();
+            if (st == ScoSessionController.State.WARMING || st == ScoSessionController.State.LISTENING
+                    || st == ScoSessionController.State.READY) {
+                controller.onScoDisconnected();
+            } else if (st == ScoSessionController.State.CONNECTING) {
+                armScoConnectTimeout(); // HFP 缺失/建立失败兜底：6s 仍 CONNECTING 才判死
+            }
+        }
+    }
+
+    /** API30 轨建立超时兜底：> TWS eSCO 建立 1.5~3.5s 上限的 6s 内无 CONNECTED 才判死。 */
+    private void armScoConnectTimeout() {
+        if (pendingScoConnectTimeout != null) {
+            return; // 已武装
+        }
+        pendingScoConnectTimeout = () -> {
+            pendingScoConnectTimeout = null;
+            if (controller.getState() == ScoSessionController.State.CONNECTING) {
+                Diag.bp("H-SCO.API30轨道", "6s 内未收到 CONNECTED（HFP 未建立）→ 回退");
+                controller.onScoDisconnected();
+            }
+        };
+        control.postDelayed(pendingScoConnectTimeout, 6000L);
+    }
+
+    private void cancelScoConnectTimeout() {
+        if (pendingScoConnectTimeout != null) {
+            control.removeCallbacks(pendingScoConnectTimeout);
+            pendingScoConnectTimeout = null;
         }
     }
 
@@ -259,6 +309,10 @@ public final class DualTrackScoManager {
         warmupTrack.play();
         short[] silence = new short[WARMUP_SAMPLES]; // 400ms 全零
         int written = warmupTrack.write(silence, 0, silence.length, AudioTrack.WRITE_BLOCKING);
+        // WRITE_BLOCKING 只保证入队（实测 ~31ms），静音流真正排空上 SCO 线材需 ~400ms——
+        // 必须等排空完成再 stop（否则未播部分被丢弃，预热名存实亡），且 deadline 语义忠实
+        // "预热 400ms 完成后才启动"。
+        SystemClock.sleep(ScoSessionController.WARMUP_MS);
         warmupTrack.stop();
         warmupTrack.release();
         warmupTrack = null;
@@ -303,11 +357,28 @@ public final class DualTrackScoManager {
         final AudioRecord rec = monitorRecord;
         monitorThread = new Thread(() -> {
             short[] buf = new short[FRAME_SAMPLES];
+            int frameIdx = 0; // 总帧号
+            int logged = 0; // 3-5 校准：门控后前 25 帧（≈500ms）逐帧记录峰值（瞬态 + 稳态底噪对照）
             while (monitorRunning) {
                 int n = rec.read(buf, 0, buf.length);
                 if (n <= 0) {
                     continue; // 瞬时错误容忍；monitorRunning=false 时退出
                 }
+                int peak = 0;
+                for (int i = 0; i < n; i++) {
+                    int v = buf[i] < 0 ? -buf[i] : buf[i];
+                    if (v > peak) {
+                        peak = v;
+                    }
+                }
+                if (logged < 25) {
+                    Diag.bp("H-SCO.能量采样", "帧#" + frameIdx + " peak=" + peak);
+                    logged++;
+                } else if (peak >= 300) {
+                    // 人声候选：稳态底噪实测上限 222（批次 1），≥300 的人声帧逐帧留样供 3-5 定版
+                    Diag.bp("H-SCO.能量采样", "帧#" + frameIdx + " peak=" + peak + "（人声候选）");
+                }
+                frameIdx++;
                 final short[] copy = new short[n];
                 System.arraycopy(buf, 0, copy, 0, n);
                 control.post(() -> controller.onPcmFrame(copy, n));
@@ -316,6 +387,48 @@ public final class DualTrackScoManager {
         monitorThread.start();
         Diag.bp("H-SCO.门控开始", "录音监控启动（8s 首声 deadline 计时中，能量阈值="
                 + ScoSessionController.DEFAULT_ENERGY_THRESHOLD + " 可调）");
+        Diag.bp("H-SCO.路由断言", "monitor routedDevice=" + deviceTypeName(rec.getRoutedDevice())
+                + "（3-1 铁证，应为 BLUETOOTH_SCO(7)）");
+    }
+
+    /** 3-4 铁证：回退/释放后新开探针录音，路由应回落 BUILTIN_MIC(15)。 */
+    private void probePostFallbackRoute() {
+        try {
+            int minBuf = AudioRecord.getMinBufferSize(SAMPLE_RATE,
+                    AudioFormat.CHANNEL_IN_MONO, AudioFormat.ENCODING_PCM_16BIT);
+            AudioRecord probe = new AudioRecord.Builder()
+                    .setAudioSource(MediaRecorder.AudioSource.VOICE_COMMUNICATION)
+                    .setAudioFormat(new AudioFormat.Builder()
+                            .setEncoding(AudioFormat.ENCODING_PCM_16BIT)
+                            .setSampleRate(SAMPLE_RATE)
+                            .setChannelMask(AudioFormat.CHANNEL_IN_MONO)
+                            .build())
+                    .setBufferSizeInBytes(Math.max(minBuf, 1280))
+                    .build();
+            if (probe.getState() == AudioRecord.STATE_INITIALIZED) {
+                Diag.bp("H-SCO.路由断言", "回退后 probe routedDevice="
+                        + deviceTypeName(probe.getRoutedDevice()) + "（3-4 应为 BUILTIN_MIC(15)）");
+            }
+            probe.release();
+        } catch (Exception e) {
+            Diag.bp("H-SCO.路由断言", "probe 失败: " + e);
+        }
+    }
+
+    private static String deviceTypeName(AudioDeviceInfo d) {
+        if (d == null) {
+            return "null";
+        }
+        int t = d.getType();
+        String name;
+        if (t == AudioDeviceInfo.TYPE_BLUETOOTH_SCO) {
+            name = "BLUETOOTH_SCO";
+        } else if (t == AudioDeviceInfo.TYPE_BUILTIN_MIC) {
+            name = "BUILTIN_MIC";
+        } else {
+            name = "type" + t;
+        }
+        return name + "(" + t + ")";
     }
 
     // ── 清理（专家红线五，幂等，逆序） ──
@@ -340,6 +453,7 @@ public final class DualTrackScoManager {
             warmupTrack = null;
         }
         cancelApi31Timeout();
+        cancelScoConnectTimeout();
         if (pendingDeadline != null) {
             control.removeCallbacks(pendingDeadline);
             pendingDeadline = null;

@@ -36,6 +36,12 @@ public final class ScoSessionController {
     public static final int DEFAULT_ENERGY_THRESHOLD = 150;
     /** 连续超阈值帧数：3 帧 ≈ 60ms（20ms/帧） */
     public static final int CONSECUTIVE_HIGH_FRAMES = 3;
+    /**
+     * 路由切换瞬态跳过帧数：进入 LISTENING 后前 5 帧（≈100ms）为 AudioRecord 切入蓝牙 mSBC
+     * 通道时 DSP 增控制（AGC）/直流偏置滤波未收敛的开关冲击脉冲（Pop Noise），强制静默跳过、
+     * 不参与门限计数（2026-12-11 批次 1 实测：瞬态峰值 237~491，稳态底噪 ≤222——专家批次 2 拍板）。
+     */
+    public static final int ROUTE_SWITCH_SKIP_FRAMES = 5;
 
     /** 状态机回调（调用线程 = 控制线程） */
     public interface Listener {
@@ -53,6 +59,7 @@ public final class ScoSessionController {
     private boolean hasDetectedValidAudio;
     private boolean readyFired;
     private int energyThreshold = DEFAULT_ENERGY_THRESHOLD;
+    private int skipFramesRemaining; // LISTENING 入口的路由切换瞬态跳过余量（仅有效帧消耗）
 
     public ScoSessionController(Listener listener) {
         this.listener = listener;
@@ -78,6 +85,7 @@ public final class ScoSessionController {
         }
         state = State.WARMING;
         consecutiveHigh = 0;
+        skipFramesRemaining = 0;
         return true;
     }
 
@@ -88,6 +96,7 @@ public final class ScoSessionController {
         }
         state = State.LISTENING;
         consecutiveHigh = 0;
+        skipFramesRemaining = ROUTE_SWITCH_SKIP_FRAMES; // 门控入口重置瞬态跳过（每会话独立）
         firstSoundDeadlineMs = nowMs + FIRST_SOUND_DEADLINE_MS;
         return true;
     }
@@ -110,6 +119,11 @@ public final class ScoSessionController {
             return true;
         }
         if (state != State.LISTENING || frame == null || len <= 0) {
+            return hasDetectedValidAudio;
+        }
+        if (skipFramesRemaining > 0) {
+            // 路由切换瞬态（Pop Noise）：静默丢弃，不消耗连续计数、不触发命中；deadline 不受影响
+            skipFramesRemaining--;
             return hasDetectedValidAudio;
         }
         int peak = 0;

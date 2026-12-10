@@ -49,6 +49,13 @@ public class ScoSessionControllerTest {
         return t0 + ScoSessionController.WARMUP_MS + ScoSessionController.FIRST_SOUND_DEADLINE_MS;
     }
 
+    /** 消耗掉门控后前 5 帧路由切换瞬态（2026-12-11 批次 1 实测语义，专家批次 2 拍板） */
+    private static void skipTransient(ScoSessionController c) {
+        for (int i = 0; i < ScoSessionController.ROUTE_SWITCH_SKIP_FRAMES; i++) {
+            assertFalse(c.onPcmFrame(frame(0), 320));
+        }
+    }
+
     // ── 正常命中路径 ──
 
     @Test
@@ -58,6 +65,7 @@ public class ScoSessionControllerTest {
         long deadline = driveToListening(c, 1000);
         assertEquals(ScoSessionController.State.LISTENING, c.getState());
         assertEquals("deadline = 预热完成 + 8000", 9400L, deadline);
+        skipTransient(c); // 前 5 帧瞬态跳过后才开始正常门控
 
         assertFalse(c.onPcmFrame(frame(200), 320)); // 1/3
         assertFalse(c.onPcmFrame(frame(200), 320)); // 2/3
@@ -106,6 +114,7 @@ public class ScoSessionControllerTest {
         Rec rec = new Rec();
         ScoSessionController c = new ScoSessionController(rec);
         driveToListening(c, 0);
+        skipTransient(c);
 
         // 高高低的 streak 被清零，重新计 3 连才命中
         assertFalse(c.onPcmFrame(frame(300), 320));
@@ -120,9 +129,31 @@ public class ScoSessionControllerTest {
     }
 
     @Test
+    public void routeSwitchTransient_firstFiveHighFramesIgnored_thenNormalGating() {
+        // 2026-12-11 批次 1 实测：AudioRecord 切入 mSBC 前 ~100ms 存在 DSP/AGC 收敛开关脉冲
+        // （实测峰值 237~491 > 阈值 150），必须静默跳过——即使全为超高能量帧也不得命中
+        Rec rec = new Rec();
+        ScoSessionController c = new ScoSessionController(rec);
+        driveToListening(c, 0);
+        for (int i = 0; i < ScoSessionController.ROUTE_SWITCH_SKIP_FRAMES; i++) {
+            assertFalse(c.onPcmFrame(frame(9999), 320));
+        }
+        assertFalse("瞬态帧不得置位有效音频", c.hasDetectedValidAudio());
+        assertEquals("瞬态帧不得触发 ready", 0, rec.readyCount);
+        assertEquals(ScoSessionController.State.LISTENING, c.getState());
+
+        // 第 6 帧起恢复正常门控：3 连命中；跳过帧不重置 deadline（8s 语义不变）
+        assertFalse(c.onPcmFrame(frame(200), 320));
+        assertFalse(c.onPcmFrame(frame(200), 320));
+        assertTrue(c.onPcmFrame(frame(200), 320));
+        assertEquals(1, rec.readyCount);
+    }
+
+    @Test
     public void exactlyThreeConsecutive_triggers() {
         ScoSessionController c = new ScoSessionController(null);
         driveToListening(c, 0);
+        skipTransient(c);
         assertFalse(c.onPcmFrame(frame(151), 320)); // 阈值边界：151 ≥ 150 算高
         assertFalse(c.onPcmFrame(frame(151), 320));
         assertTrue(c.onPcmFrame(frame(151), 320));
@@ -160,6 +191,7 @@ public class ScoSessionControllerTest {
     public void energyThresholdAdjustable_runtime() {
         ScoSessionController c = new ScoSessionController(null);
         driveToListening(c, 0);
+        skipTransient(c);
         assertFalse(c.onPcmFrame(frame(300), 320)); // 默认阈值 150：300 高
         c.setEnergyThreshold(5000);                  // 3-5 实测校准入口
         assertFalse(c.onPcmFrame(frame(300), 320)); // 阈值上调后 300 低 → streak 清零
@@ -174,6 +206,7 @@ public class ScoSessionControllerTest {
     public void negativePeak_countsAsEnergy() {
         ScoSessionController c = new ScoSessionController(null);
         driveToListening(c, 0);
+        skipTransient(c);
         assertFalse(c.onPcmFrame(frame(-3000), 320));
         assertFalse(c.onPcmFrame(frame(-3000), 320));
         assertTrue(c.onPcmFrame(frame(-3000), 320));
@@ -192,9 +225,10 @@ public class ScoSessionControllerTest {
         assertEquals(1, rec.fallbacks.size());
         assertEquals(ScoSessionController.REASON_SCO_LOST, rec.fallbacks.get(0));
 
-        // 可重启：第二会话 ready 钩子重新武装
+        // 可重启：第二会话 ready 钩子重新武装（瞬态跳过余量随 onWarmupComplete 重置）
         long deadline2 = driveToListening(c, 10_000);
         assertEquals(18_400L, deadline2); // 预热完成 10400 + 8000
+        skipTransient(c);
         c.onPcmFrame(frame(500), 320);
         c.onPcmFrame(frame(500), 320);
         assertTrue(c.onPcmFrame(frame(500), 320));
@@ -227,6 +261,9 @@ public class ScoSessionControllerTest {
             }
             if (target == ScoSessionController.State.READY) {
                 assertTrue(c.onWarmupComplete(400));
+                for (int i = 0; i < ScoSessionController.ROUTE_SWITCH_SKIP_FRAMES; i++) {
+                    c.onPcmFrame(frame(0), 320); // 瞬态跳过帧
+                }
                 c.onPcmFrame(frame(999), 320);
                 c.onPcmFrame(frame(999), 320);
                 c.onPcmFrame(frame(999), 320);
@@ -277,6 +314,7 @@ public class ScoSessionControllerTest {
         assertEquals("非 LISTENING 态 getter 恒 0", 0L, c.getFirstSoundDeadlineMs());
         driveToListening(c, 0);
         assertEquals(ScoSessionController.FIRST_SOUND_DEADLINE_MS + 400L, c.getFirstSoundDeadlineMs());
+        skipTransient(c);
         c.onPcmFrame(frame(200), 320);
         c.onPcmFrame(frame(200), 320);
         c.onPcmFrame(frame(200), 320);
