@@ -1,0 +1,197 @@
+<?xml version="1.0" encoding="utf-8"?>
+<manifest xmlns:android="http://schemas.android.com/apk/res/android"
+    xmlns:tools="http://schemas.android.com/tools">
+
+    <!-- =====================================================================
+         1. 核心网络与双网并行路由权限 (5G蜂窝外网 + Wi-Fi P2P局域网隔离)
+         ===================================================================== -->
+    <uses-permission android:name="android.permission.INTERNET" />
+    <uses-permission android:name="android.permission.ACCESS_NETWORK_STATE" />
+    <uses-permission android:name="android.permission.CHANGE_NETWORK_STATE" />
+    <uses-permission android:name="android.permission.ACCESS_WIFI_STATE" />
+    <uses-permission android:name="android.permission.CHANGE_WIFI_STATE" />
+    <!-- mDNS 组播（MdnsAdbDiscovery 组播查询路径） -->
+    <uses-permission android:name="android.permission.CHANGE_WIFI_MULTICAST_STATE" />
+
+    <!-- =====================================================================
+         2. 蓝牙与 Wi-Fi Direct 近场通信 (严格区分 Android 11 车机与 Android 12+ 手机)
+         ===================================================================== -->
+    <!-- 仅在 Android 11 (API 30, DT50车机) 及以下生效，避免 Android 12+ 强索定位 -->
+    <uses-permission
+        android:name="android.permission.BLUETOOTH"
+        android:maxSdkVersion="30" />
+    <uses-permission
+        android:name="android.permission.BLUETOOTH_ADMIN"
+        android:maxSdkVersion="30" />
+    <!-- 阶段三 BLE 广播 Android 11 双轨：FINE_LOCATION 运行时（DT50 实测必须）。
+         BACKGROUND_LOCATION 使系统权限页渲染"始终允许"选项（缺它则只显示
+         "仅在使用中允许"）——后台 BLE/Wi-Fi 扫描（息屏跳板发现）必需；
+         注意 ACCESS_FINE/COARSE 均不加 maxSdkVersion：Android 12+ 手机后台
+         扫描不受限（2026-12-04 专家两步递进规则核对） -->
+    <uses-permission android:name="android.permission.ACCESS_FINE_LOCATION" />
+    <uses-permission android:name="android.permission.ACCESS_COARSE_LOCATION" />
+    <uses-permission android:name="android.permission.ACCESS_BACKGROUND_LOCATION" />
+
+    <!-- Android 12 (API 31)+ 现代近场权限，明确声明不用于物理定位（实车小米17必需，
+         缺失时 BLE 扫描/广播在 Android 12+ 静默失败） -->
+    <uses-permission
+        android:name="android.permission.BLUETOOTH_SCAN"
+        android:usesPermissionFlags="neverForLocation"
+        tools:targetApi="s" />
+    <uses-permission android:name="android.permission.BLUETOOTH_CONNECT" />
+    <uses-permission android:name="android.permission.BLUETOOTH_ADVERTISE" />
+    <uses-permission
+        android:name="android.permission.NEARBY_WIFI_DEVICES"
+        android:usesPermissionFlags="neverForLocation"
+        tools:targetApi="tiramisu" />
+
+    <!-- =====================================================================
+         3. 双向智能音频路由、车载顶棚麦(SCO)与录音状态监听 (阶段三音频预留)
+         ===================================================================== -->
+    <uses-permission android:name="android.permission.MODIFY_AUDIO_SETTINGS" />
+    <uses-permission android:name="android.permission.RECORD_AUDIO" />
+
+    <!-- =====================================================================
+         4. 全局悬浮窗、后台极限保活与系统状态捕获
+         ===================================================================== -->
+    <uses-permission android:name="android.permission.SYSTEM_ALERT_WINDOW" />
+    <uses-permission android:name="android.permission.WAKE_LOCK" />
+    <uses-permission android:name="android.permission.DISABLE_KEYGUARD" />
+    <uses-permission android:name="android.permission.REQUEST_IGNORE_BATTERY_OPTIMIZATIONS" />
+    <uses-permission android:name="android.permission.RECEIVE_BOOT_COMPLETED" />
+    <uses-permission android:name="android.permission.POST_NOTIFICATIONS" />
+
+    <!-- 前台服务全家桶 (兼容 Android 14~17 强校验，Android 11 自动向下兼容)；
+         声明并集保持两端一致，service 的 foregroundServiceType 按各自角色声明 -->
+    <uses-permission android:name="android.permission.FOREGROUND_SERVICE" />
+    <uses-permission android:name="android.permission.FOREGROUND_SERVICE_DATA_SYNC" />
+    <uses-permission android:name="android.permission.FOREGROUND_SERVICE_MEDIA_PROJECTION" />
+    <uses-permission android:name="android.permission.FOREGROUND_SERVICE_CONNECTED_DEVICE" />
+    <uses-permission android:name="android.permission.FOREGROUND_SERVICE_MICROPHONE" />
+    <uses-permission android:name="android.permission.FOREGROUND_SERVICE_SPECIAL_USE" />
+
+    <!-- 特殊系统访问权限 (引导用户开启，或预留后期一键扩展能力) -->
+    <uses-permission
+        android:name="android.permission.PACKAGE_USAGE_STATS"
+        tools:ignore="ProtectedPermissions" />
+    <uses-permission
+        android:name="android.permission.QUERY_ALL_PACKAGES"
+        tools:ignore="QueryAllPackagesPermission" />
+    <uses-permission
+        android:name="android.permission.WRITE_SECURE_SETTINGS"
+        tools:ignore="ProtectedPermissions" />
+
+    <!-- =====================================================================
+         5. 硬件特性声明 (设为 false 确保平板/车机/手机全形态无障碍安装)
+         ===================================================================== -->
+    <uses-feature
+        android:name="android.hardware.bluetooth"
+        android:required="false" />
+    <uses-feature
+        android:name="android.hardware.bluetooth_le"
+        android:required="false" />
+    <uses-feature
+        android:name="android.hardware.wifi.direct"
+        android:required="false" />
+    <uses-feature
+        android:name="android.hardware.microphone"
+        android:required="false" />
+
+    <application
+        android:allowBackup="false"
+        android:hardwareAccelerated="true"
+        android:icon="@mipmap/ic_launcher"
+        android:label="@string/app_name"
+        android:supportsRtl="true"
+        android:theme="@android:style/Theme.Material.Light.NoActionBar">
+
+        <service
+            android:name=".FloatService"
+            android:exported="false"
+            android:foregroundServiceType="connectedDevice"/>
+
+        <!-- 阶段三：车机侧无感建连编排（P2P GO + BLE 广播，doc/15） -->
+        <service
+            android:name=".CarLinkService"
+            android:exported="false"
+            android:foregroundServiceType="connectedDevice"/>
+
+        <!-- 阶段三 3.6 自启链：开机恢复投屏 + 蓝牙连接唤醒（ACL_CONNECTED 预留） -->
+        <receiver
+            android:name=".BootReceiver"
+            android:exported="false">
+            <intent-filter>
+                <action android:name="android.intent.action.BOOT_COMPLETED"/>
+                <action android:name="android.bluetooth.device.action.ACL_CONNECTED"/>
+            </intent-filter>
+        </receiver>
+
+        <activity
+            android:name=".SimpleReceiverActivity"
+            android:exported="true">
+            <intent-filter>
+                <action android:name="android.intent.action.MAIN"/>
+                <category android:name="android.intent.category.LAUNCHER"/>
+            </intent-filter>
+        </activity>
+
+        <!-- 桌面"悬浮窗"快捷入口：NoDisplay 中转，直接恢复悬浮面板 -->
+        <activity
+            android:name=".FloatingPanelEntryActivity"
+            android:exported="false"
+            android:theme="@android:style/Theme.NoDisplay"
+            android:noHistory="true"/>
+
+        <activity-alias
+            android:name="FloatingPanelLauncher"
+            android:targetActivity=".FloatingPanelEntryActivity"
+            android:label="悬浮窗"
+            android:icon="@drawable/ic_float_window"
+            android:enabled="true"
+            android:exported="true">
+            <intent-filter>
+                <action android:name="android.intent.action.MAIN"/>
+                <category android:name="android.intent.category.LAUNCHER"/>
+            </intent-filter>
+        </activity-alias>
+
+        <!-- 特殊组件一：全局无障碍服务 (零 ADB 下实现虚拟导航、模拟触控；类为预留空壳) -->
+        <service
+            android:name=".access.CarLinkAccessibilityService"
+            android:exported="true"
+            android:label="@string/accessibility_service_label"
+            android:permission="android.permission.BIND_ACCESSIBILITY_SERVICE">
+            <intent-filter>
+                <action android:name="android.accessibilityservice.AccessibilityService" />
+            </intent-filter>
+            <meta-data
+                android:name="android.accessibilityservice"
+                android:resource="@xml/accessibility_service_config" />
+        </service>
+
+        <!-- 特殊组件二：通知监听服务 (辅助后台剪贴板同步与媒体状态感知；类为预留空壳) -->
+        <service
+            android:name=".access.CarLinkNotificationListener"
+            android:exported="true"
+            android:label="@string/notification_listener_label"
+            android:permission="android.permission.BIND_NOTIFICATION_LISTENER_SERVICE">
+            <intent-filter>
+                <action android:name="android.service.notification.NotificationListenerService" />
+            </intent-filter>
+        </service>
+
+        <!-- 特殊组件三：设备管理器 (零 ADB 下提供标准一键锁屏权限；类为预留空壳) -->
+        <receiver
+            android:name=".access.CarLinkDeviceAdminReceiver"
+            android:exported="true"
+            android:label="@string/device_admin_label"
+            android:permission="android.permission.BIND_DEVICE_ADMIN">
+            <meta-data
+                android:name="android.app.device_admin"
+                android:resource="@xml/device_admin_policies" />
+            <intent-filter>
+                <action android:name="android.app.action.DEVICE_ADMIN_ENABLED" />
+            </intent-filter>
+        </receiver>
+    </application>
+</manifest>

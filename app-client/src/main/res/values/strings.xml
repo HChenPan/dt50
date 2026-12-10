@@ -1,0 +1,8 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+    <string name="app_name">MirrorClient</string>
+    <string name="accessibility_service_label">CarLink 无障碍服务</string>
+    <string name="accessibility_service_desc">用于零 ADB 下的虚拟导航、模拟触控与窗口内容捕获（车机互联投屏功能组件）</string>
+    <string name="notification_listener_label">CarLink 通知监听</string>
+    <string name="device_admin_label">CarLink 设备管理</string>
+</resources>
