@@ -83,6 +83,11 @@ public final class DualTrackScoManager {
     private int sessionGen; // 会话代数：作废延迟执行的旧探针（控制线程单写）
     private volatile int monitorSessionId = -1; // 本应用监控探针 AudioSessionId（MicMonitor 自滤，4A-4 防自激）
     private volatile int probeSessionId = -1;   // 回退后路由探针 AudioSessionId（同为自身会话）
+    // 已释放探针的会话 id 保留（不清回 -1）：AudioRecordingCallback 的配置快照可能迟到——
+    // 探针仅活 ~200ms，回调到达时 id 若已被清即自滤失效 → 幽灵 ACTIVE（4-3 复测实证）。
+    // 会话 id 全局递增，短时间内无碰撞风险。
+    private volatile int lastMonitorSessionId = -1;
+    private volatile int lastProbeSessionId = -1;
 
     public DualTrackScoManager(Context context, Listener listener) {
         this.context = context.getApplicationContext();
@@ -153,20 +158,29 @@ public final class DualTrackScoManager {
         });
     }
 
-    /** 本应用全部录音会话 id（MicMonitor 自滤用，4A-4 防自激红线一；无会话返回空数组）。 */
+    /** 本应用全部录音会话 id（MicMonitor 自滤用，4A-4 防自激红线一；含近期已释放探针 id——防迟到配置快照穿透，无会话返回空数组）。 */
     public int[] selfCaptureSessionIds() {
-        int m = monitorSessionId;
-        int p = probeSessionId;
-        if (m < 0 && p < 0) {
-            return new int[0];
+        // 去重合并：活跃 monitor/probe + 各自最近一次已释放的 id（迟到快照防线）
+        int[] all = {monitorSessionId, probeSessionId, lastMonitorSessionId, lastProbeSessionId};
+        int[] out = new int[4];
+        int n = 0;
+        for (int v : all) {
+            if (v >= 0) {
+                boolean dup = false;
+                for (int i = 0; i < n; i++) {
+                    if (out[i] == v) {
+                        dup = true;
+                        break;
+                    }
+                }
+                if (!dup) {
+                    out[n++] = v;
+                }
+            }
         }
-        if (m < 0) {
-            return new int[]{p};
-        }
-        if (p < 0) {
-            return new int[]{m};
-        }
-        return new int[]{m, p};
+        int[] res = new int[n];
+        System.arraycopy(out, 0, res, 0, n);
+        return res;
     }
 
     // ── 启动轨道 ──
@@ -373,6 +387,7 @@ public final class DualTrackScoManager {
         monitorRunning = true;
         monitorRecord.startRecording();
         monitorSessionId = monitorRecord.getAudioSessionId(); // 4A-4：MicMonitor 自滤数据源
+        lastMonitorSessionId = monitorSessionId;              // 迟到快照防线：id 永不清回 -1
         final AudioRecord rec = monitorRecord;
         monitorThread = new Thread(() -> {
             short[] buf = new short[FRAME_SAMPLES];
@@ -426,11 +441,12 @@ public final class DualTrackScoManager {
                     .build();
             if (probe.getState() == AudioRecord.STATE_INITIALIZED) {
                 probeSessionId = probe.getAudioSessionId(); // 4A-4：探针也是自身会话，MicMonitor 需自滤
+                lastProbeSessionId = probeSessionId;        // 迟到快照防线
                 Diag.bp("H-SCO.路由断言", "回退后 probe routedDevice="
                         + deviceTypeName(probe.getRoutedDevice()) + "（3-4 应为 BUILTIN_MIC(15)）");
             }
             probe.release();
-            probeSessionId = -1;
+            probeSessionId = -1; // 活跃 id 失效（lastProbeSessionId 保留）
         } catch (Exception e) {
             Diag.bp("H-SCO.路由断言", "probe 失败: " + e);
         }
@@ -464,7 +480,7 @@ public final class DualTrackScoManager {
             monitorRecord.release();
             monitorRecord = null;
         }
-        monitorSessionId = -1; // 自滤会话 id 失效（4A-4）
+        monitorSessionId = -1; // 活跃 id 失效（lastMonitorSessionId 保留供迟到快照自滤）
         monitorThread = null;
         if (warmupTrack != null) { // 红线五第 1 顺位：静音预热 AudioTrack
             try {

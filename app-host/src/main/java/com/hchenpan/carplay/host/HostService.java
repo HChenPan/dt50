@@ -1055,8 +1055,13 @@ public class HostService extends Service {
     /**
      * 0xF1 带内直通最后一跳（Q-J）：app-host → server loopback 桥（127.0.0.1:27202，
      * 短连接 1 字节即用即断，server 重拉免疫）→ server 写 control 流 [0xF1][state] → 车机。
+     * 对账路径可能撞上"身份行先于桥监听"的启动时序（实测差 ~200ms）→ 有界重试 3 次 × 600ms。
      */
     private void sendMicState(boolean active) {
+        sendMicStateRetry(active, 3);
+    }
+
+    private void sendMicStateRetry(boolean active, int attemptsLeft) {
         final byte cmd = active ? com.hchenpan.carplay.common.Protocol.MIC_ACTIVE
                 : com.hchenpan.carplay.common.Protocol.MIC_RELEASED;
         final long t0 = android.os.SystemClock.elapsedRealtime();
@@ -1067,16 +1072,39 @@ public class HostService extends Service {
                 s.getOutputStream().flush();
                 Diag.bp("H-MIC.0xF1发送", "state=" + (active ? "ACTIVE" : "RELEASED")
                         + " → server 桥(27202) 耗时=" + (android.os.SystemClock.elapsedRealtime() - t0) + "ms"
-                        + "（下一步：server 写 control 流 → 车机 mute+焦点）");
+                        + (attemptsLeft < 3 ? "（第" + (4 - attemptsLeft) + "次尝试成功）" : ""));
             } catch (Exception e) {
-                Diag.bp("H-MIC.0xF1失败", e + "（server 未拉起/已退出；断链由 FSM 影子复位+车机兜底恢复）");
+                Diag.bp("H-MIC.0xF1失败", e + "（剩余重试=" + (attemptsLeft - 1) + "）");
+                if (attemptsLeft > 1) {
+                    mainHandler().postDelayed(() -> sendMicStateRetry(active, attemptsLeft - 1), 600);
+                }
             }
         });
     }
 
+    /**
+     * 【4A-4/Q-J 4-3】server 重拉成功即影子对账（FSM 日志锚点）。
+     * 杀 server 的快速重拉不经 FSM transitionTo（P2P 链路未断，H_STREAMING 内监控循环直接
+     * 重拉，2026-12-11 实测 1.3s 恢复）——transitionTo 的出口复位覆盖不到此路径。而车机侧
+     * 新会话已被兜底恢复复位为"未静音"，两侧必须重新对齐：麦占用中 → 重发 0xF1[0x01] 让
+     * 车机重新静音（录音不中断语义）；已无占用 → 影子复位 false。
+     */
+    private void reconcileMicShadowOnRestream() {
+        if (fsm == null) {
+            return;
+        }
+        boolean occupied = micMonitor != null && micMonitor.isOccupied();
+        fsm.setRemoteMicActive(occupied);
+        if (occupied) {
+            Diag.bp("4A-4.影子对账", "server 重拉 + 麦占用中 → shadow=true 重发 0xF1[0x01] 同步车机静音");
+            sendMicState(true);
+        } else {
+            Diag.bp("4A-4.影子对账", "server 重拉 → 影子复位 false（无占用）");
+        }
+    }
+
     /** 4A-4 设备验收命令（mic=start|stop 合成外部录音会话 / mic=state 快照）。 */
-    private void handleMicCommand(String action) {
-        if ("start".equals(action)) {
+    private void handleMicCommand(String action) {        if ("start".equals(action)) {
             ensureMicMonitor().simulateExternalStart();
         } else if ("stop".equals(action)) {
             if (micMonitor != null) {
@@ -1315,11 +1343,17 @@ public class HostService extends Service {
     /** server stdout 分类：启动确认/错误/普通日志 */
     private void onServerLine(String line) {
         Diag.event("server", "onServerLine(line=" + (line == null ? "null" : line.length() + "B") + ")");
-        if (line.contains("INFO: Device:") || line.contains("INFO:")) {
+        boolean serverIdentity = line.contains("INFO: Device:"); // server 启动身份行（每次拉起恰一条）
+        if (serverIdentity || line.contains("INFO:")) {
             if (state != State.STREAMING) {
                 setState(State.STREAMING);
                 log("✓ server 已启动并推流");
                 micLinkUp = true; // 【4A-4】链路就绪：MicMonitor 触发开始放行
+            }
+            if (serverIdentity) {
+                // 【4A-4/Q-J 4-3】每次 server 拉起都对账——快速重拉路径 state 始终 STREAMING
+                //（不 setState），对账必须挂在身份行而非 state 迁移上（2026-12-11 4-3 实测修正）
+                reconcileMicShadowOnRestream();
             }
         } else if (line.contains("ERROR") || line.contains("Exception")) {
             log("[srv][ERR] " + line);

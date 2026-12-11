@@ -141,7 +141,9 @@ public final class MicMonitor {
             }
         }
         for (Object sid : new ArrayList<>(known)) {
-            if (!current.contains(sid)
+            // sim-* 会话由模拟钩子独家管理（系统 config 列表里没有它们，不能被真实
+            // 差分误杀——2026-12-11 4-3 复测实证：对账时刻占用被真实事件清空）
+            if (!current.contains(sid) && !String.valueOf(sid).startsWith("sim-")
                     && gate.onRecordingStopped(sid, SystemClock.elapsedRealtime())) {
                 armPendingRelease();
             }
