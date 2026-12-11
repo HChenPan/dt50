@@ -36,6 +36,7 @@ public class Controller implements AsyncProcessor {
     private final DeviceMessageSender sender;
     private final boolean clipboardAutosync;
     private final boolean powerOn;
+    private MicCommandBridge micBridge; // 【4A-4】app-host→server 0xF1 指令桥（loopback 27202）
 
     private final KeyCharacterMap charMap = KeyCharacterMap.load(KeyCharacterMap.VIRTUAL_KEYBOARD);
 
@@ -128,6 +129,8 @@ public class Controller implements AsyncProcessor {
         }, "control-recv");
         thread.start();
         sender.start();
+        micBridge = new MicCommandBridge(sender); // 【4A-4】0xF1 带内直通入口（app-host MicMonitor 触发）
+        micBridge.start();
     }
 
     @Override
@@ -136,6 +139,9 @@ public class Controller implements AsyncProcessor {
             thread.interrupt();
         }
         sender.stop();
+        if (micBridge != null) {
+            micBridge.stop();
+        }
     }
 
     @Override

@@ -187,4 +187,13 @@ public class ProtocolTest {
         assertEquals(Long.MIN_VALUE, Protocol.PACKET_FLAG_CONFIG);
         assertEquals(Long.MIN_VALUE >>> 1, Protocol.PACKET_FLAG_KEY_FRAME);
     }
+
+    @Test
+    public void micStateFrame_wireConstantsLocked() {
+        // 【4A-4】[0xF1][0x01|0x00] 常量锁定：scrcpy-server DeviceMessage.MIC_* 与
+        // 车机 FloatService case 0xF1 均按此值硬编码，三处必须一致
+        assertEquals((byte) 0xF1, Protocol.TYPE_MIC_STATE);
+        assertEquals(1, Protocol.MIC_ACTIVE);
+        assertEquals(0, Protocol.MIC_RELEASED);
+    }
 }

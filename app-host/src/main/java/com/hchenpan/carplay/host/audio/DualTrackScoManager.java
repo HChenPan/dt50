@@ -81,6 +81,8 @@ public final class DualTrackScoManager {
     private Runnable pendingScoConnectTimeout; // API30 轨建立超时（6s，sticky 初始广播不判死）
     private Runnable pendingDeadline;
     private int sessionGen; // 会话代数：作废延迟执行的旧探针（控制线程单写）
+    private volatile int monitorSessionId = -1; // 本应用监控探针 AudioSessionId（MicMonitor 自滤，4A-4 防自激）
+    private volatile int probeSessionId = -1;   // 回退后路由探针 AudioSessionId（同为自身会话）
 
     public DualTrackScoManager(Context context, Listener listener) {
         this.context = context.getApplicationContext();
@@ -149,6 +151,22 @@ public final class DualTrackScoManager {
             controller.setEnergyThreshold(threshold);
             Diag.bp("H-SCO.阈值", "energyThreshold=" + threshold);
         });
+    }
+
+    /** 本应用全部录音会话 id（MicMonitor 自滤用，4A-4 防自激红线一；无会话返回空数组）。 */
+    public int[] selfCaptureSessionIds() {
+        int m = monitorSessionId;
+        int p = probeSessionId;
+        if (m < 0 && p < 0) {
+            return new int[0];
+        }
+        if (m < 0) {
+            return new int[]{p};
+        }
+        if (p < 0) {
+            return new int[]{m};
+        }
+        return new int[]{m, p};
     }
 
     // ── 启动轨道 ──
@@ -354,6 +372,7 @@ public final class DualTrackScoManager {
         }
         monitorRunning = true;
         monitorRecord.startRecording();
+        monitorSessionId = monitorRecord.getAudioSessionId(); // 4A-4：MicMonitor 自滤数据源
         final AudioRecord rec = monitorRecord;
         monitorThread = new Thread(() -> {
             short[] buf = new short[FRAME_SAMPLES];
@@ -386,7 +405,7 @@ public final class DualTrackScoManager {
         }, "dual-track-sco-monitor");
         monitorThread.start();
         Diag.bp("H-SCO.门控开始", "录音监控启动（8s 首声 deadline 计时中，能量阈值="
-                + ScoSessionController.DEFAULT_ENERGY_THRESHOLD + " 可调）");
+                + controller.getEnergyThreshold() + " 可调）");
         Diag.bp("H-SCO.路由断言", "monitor routedDevice=" + deviceTypeName(rec.getRoutedDevice())
                 + "（3-1 铁证，应为 BLUETOOTH_SCO(7)）");
     }
@@ -406,10 +425,12 @@ public final class DualTrackScoManager {
                     .setBufferSizeInBytes(Math.max(minBuf, 1280))
                     .build();
             if (probe.getState() == AudioRecord.STATE_INITIALIZED) {
+                probeSessionId = probe.getAudioSessionId(); // 4A-4：探针也是自身会话，MicMonitor 需自滤
                 Diag.bp("H-SCO.路由断言", "回退后 probe routedDevice="
                         + deviceTypeName(probe.getRoutedDevice()) + "（3-4 应为 BUILTIN_MIC(15)）");
             }
             probe.release();
+            probeSessionId = -1;
         } catch (Exception e) {
             Diag.bp("H-SCO.路由断言", "probe 失败: " + e);
         }
@@ -443,6 +464,7 @@ public final class DualTrackScoManager {
             monitorRecord.release();
             monitorRecord = null;
         }
+        monitorSessionId = -1; // 自滤会话 id 失效（4A-4）
         monitorThread = null;
         if (warmupTrack != null) { // 红线五第 1 顺位：静音预热 AudioTrack
             try {

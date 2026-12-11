@@ -79,6 +79,7 @@ public class HostStateMachine {
     private boolean is5555Solidified = false;
     private volatile long lastP2pFailTs; // 【DT50-13】P2P 失败时刻：H_BLE_SCANNING 冷却 3s 内忽略新命中
     private int p2pFailStreak; // 【改造 2-3】连续 join 失败计数：3 次 → svc wifi 驱动级冷复位
+    private volatile boolean isRemoteMicActive = false; // 【4A-4/Q-J】0xF1 影子布尔：仅记录不迁移，H_STREAMING 退出即复位
     private final Runnable watchdogTask = () -> postEvent(EventType.WATCHDOG_TIMEOUT, null);
 
     public HostStateMachine(Context context, Hooks hooks) {
@@ -92,6 +93,15 @@ public class HostStateMachine {
     public Handler getFsmHandler() { return fsmHandler; }
     public State getCurrentState() { return currentState; }
     public boolean is5555Solidified() { return is5555Solidified; }
+
+    /** 【4A-4/Q-J】0xF1 影子布尔：仅记录（绝不调用 postEvent——4-4 FSM 隔离验收）。 */
+    public void setRemoteMicActive(boolean v) {
+        isRemoteMicActive = v;
+    }
+
+    public boolean isRemoteMicActive() {
+        return isRemoteMicActive;
+    }
 
     /** 【AXIOM-0 + Q9 守卫】任何执行 adb_wifi_enabled 写入/端口扫描的方法入口必须先过此校验 */
     public boolean assertCanActivateAdbWifi(boolean isConnectedToCarLinkLoh) {
@@ -248,6 +258,13 @@ public class HostStateMachine {
 
     private void transitionTo(State next) {
         cancelWatchdog();
+        // 【4A-4/Q-J】影子复位单点收口：H_STREAMING 任何出口（LINK_LOST/RUNTIME_5555_LOST/
+        // WATCHDOG_TIMEOUT 及未来新增）必经此处——断链重拉后 isRemoteMicActive 自动复位
+        // false（doc/41 验收 4-3，FSM 日志锚点）。0xF1 本身不走事件、不触发迁移（4-4）。
+        if (currentState == State.H_STREAMING && isRemoteMicActive) {
+            isRemoteMicActive = false;
+            Diag.bp("4A-4.影子复位", "H_STREAMING 退出 → isRemoteMicActive=false（断链兜底）");
+        }
         Log.i(TAG, "Transition: " + currentState + " -> " + next);
         Diag.bp("FSM.T", currentState + " -> " + next);
         currentState = next;
@@ -281,6 +298,10 @@ public class HostStateMachine {
                 hooks.connectP2pGoNative();
                 break;
             case H_STREAMING:
+                if (isRemoteMicActive) { // 【4A-4/Q-J】断链重拉防御性复位（与 transitionTo 出口收口双保险）
+                    isRemoteMicActive = false;
+                    Diag.bp("4A-4.影子复位", "H_STREAMING 进入防御性复位 isRemoteMicActive=false");
+                }
                 hooks.launchCarLinkServerAndHeartbeat();
                 break;
             default:

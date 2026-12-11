@@ -442,6 +442,7 @@ public class HostService extends Service {
         startAsForeground();
         LogServer.start();
         LogServer.setCommandHandler(this::dispatchCommand);
+        ensureMicMonitor(); // 【4A-4】全局麦克风监听早注册（中途开始的会话首个 config 事件即上报）
         requestBatteryWhitelistOnce();
         log("HostService 就绪（前台服务，自动恢复投屏）");
         // 阶段三步骤 3：BLE 发现循环（四元组到达 → 步骤 4 specifier 挂载点）
@@ -930,8 +931,12 @@ public class HostService extends Service {
         }
     }
 
-    /** 4A-3 设备验收触发器（3-1~3-7 经 PC 通道 CMD:sco=start|stop 驱动；正式业务接线在 4A-4 MicMonitor） */
+    /** 4A-3 设备验收触发器（3-1~3-7 经 PC 通道 CMD:sco=start|stop 驱动；4A-4 起由 MicMonitor 正式业务接线驱动） */
     private DualTrackScoManager scoManager;
+
+    // ──【4A-4】MicMonitor（全局麦克风监听 → 0xF1 带内直通 + SCO 切麦）──
+    private com.hchenpan.carplay.host.audio.MicMonitor micMonitor;
+    private volatile boolean micLinkUp; // 推流链路就绪（server 拉起成功）——链路未就绪时忽略麦占用触发
 
     /** PC hub 命令分发（与按钮同代码路径）；UI 类命令转发 MainActivity 钩子 */
     private void dispatchCommand(String cmd) {
@@ -967,6 +972,10 @@ public class HostService extends Service {
                     handleScoCommand(cmd.substring(4));
                     break;
                 }
+                if (cmd.startsWith("mic=")) { // 【4A-4】模拟外部录音会话（4-1~4-4 验收钩子）
+                    handleMicCommand(cmd.substring(4));
+                    break;
+                }
                 MainActivity.dispatchUiCommand(cmd); // pair/discover/keys
         }
     }
@@ -988,7 +997,7 @@ public class HostService extends Service {
         }
     }
 
-    /** 惰性构造（start/thresh 共用；正式业务接线在 4A-4 MicMonitor）。 */
+    /** 惰性构造（start/thresh 共用；4A-4 起由 MicMonitor 正式业务接线驱动）。 */
     private DualTrackScoManager ensureScoManager() {
         if (scoManager == null) {
             scoManager = new DualTrackScoManager(getApplicationContext(),
@@ -1005,6 +1014,80 @@ public class HostService extends Service {
                     });
         }
         return scoManager;
+    }
+
+    // ──【4A-4】MicMonitor → 0xF1 带内直通（Q-J）+ SCO 切麦（专家时序联动）──
+
+    /** 惰性构造并注册（onCreate 早注册——中途开始的录音会话首个 config 事件即上报）。 */
+    private com.hchenpan.carplay.host.audio.MicMonitor ensureMicMonitor() {
+        if (micMonitor == null) {
+            micMonitor = new com.hchenpan.carplay.host.audio.MicMonitor(getApplicationContext(),
+                    // 自滤数据源：SCO 管理器的监控/路由探针会话 id（动态查询，专家防自激红线一）
+                    () -> scoManager != null ? scoManager.selfCaptureSessionIds() : new int[0],
+                    new com.hchenpan.carplay.host.audio.MicMonitor.Listener() {
+                        @Override
+                        public void onMicActive() {
+                            if (!micLinkUp) {
+                                log("[MIC] 外部录音激活但推流链路未就绪 → 忽略（不触发 0xF1/SCO）");
+                                return;
+                            }
+                            log("[MIC] 外部录音激活 → 0xF1[0x01] 秒发 + SCO 并行拉起");
+                            fsm.setRemoteMicActive(true); // Q-J 影子：仅记录，不迁移（4-4）
+                            sendMicState(true);           // 先发（车机音乐 <30ms 秒停）
+                            ensureScoManager().startSco(); // 并行异步（不等 SCO 握手）
+                        }
+
+                        @Override
+                        public void onMicReleased() {
+                            log("[MIC] 外部录音结束（300ms 防抖）→ 0xF1[0x00] + SCO 释放");
+                            fsm.setRemoteMicActive(false);
+                            sendMicState(false);
+                            if (scoManager != null) {
+                                scoManager.releaseSco();
+                            }
+                        }
+                    });
+            micMonitor.register();
+        }
+        return micMonitor;
+    }
+
+    /**
+     * 0xF1 带内直通最后一跳（Q-J）：app-host → server loopback 桥（127.0.0.1:27202，
+     * 短连接 1 字节即用即断，server 重拉免疫）→ server 写 control 流 [0xF1][state] → 车机。
+     */
+    private void sendMicState(boolean active) {
+        final byte cmd = active ? com.hchenpan.carplay.common.Protocol.MIC_ACTIVE
+                : com.hchenpan.carplay.common.Protocol.MIC_RELEASED;
+        final long t0 = android.os.SystemClock.elapsedRealtime();
+        executor.execute(() -> {
+            try (java.net.Socket s = new java.net.Socket()) {
+                s.connect(new java.net.InetSocketAddress("127.0.0.1", 27202), 500);
+                s.getOutputStream().write(cmd);
+                s.getOutputStream().flush();
+                Diag.bp("H-MIC.0xF1发送", "state=" + (active ? "ACTIVE" : "RELEASED")
+                        + " → server 桥(27202) 耗时=" + (android.os.SystemClock.elapsedRealtime() - t0) + "ms"
+                        + "（下一步：server 写 control 流 → 车机 mute+焦点）");
+            } catch (Exception e) {
+                Diag.bp("H-MIC.0xF1失败", e + "（server 未拉起/已退出；断链由 FSM 影子复位+车机兜底恢复）");
+            }
+        });
+    }
+
+    /** 4A-4 设备验收命令（mic=start|stop 合成外部录音会话 / mic=state 快照）。 */
+    private void handleMicCommand(String action) {
+        if ("start".equals(action)) {
+            ensureMicMonitor().simulateExternalStart();
+        } else if ("stop".equals(action)) {
+            if (micMonitor != null) {
+                micMonitor.simulateExternalStop();
+            }
+        } else if ("state".equals(action)) {
+            log("[MIC] gate占用=" + (micMonitor != null && micMonitor.isOccupied())
+                    + " shadow=" + (fsm != null && fsm.isRemoteMicActive())
+                    + " sco=" + (scoManager != null ? scoManager.getStateLabel() : "null")
+                    + " micLinkUp=" + micLinkUp);
+        }
     }
 
     // ── 状态机（从 MainActivity 原样迁移；输入源改为 prefs）──
@@ -1236,6 +1319,7 @@ public class HostService extends Service {
             if (state != State.STREAMING) {
                 setState(State.STREAMING);
                 log("✓ server 已启动并推流");
+                micLinkUp = true; // 【4A-4】链路就绪：MicMonitor 触发开始放行
             }
         } else if (line.contains("ERROR") || line.contains("Exception")) {
             log("[srv][ERR] " + line);
@@ -1284,6 +1368,7 @@ public class HostService extends Service {
 
     /** server 进程退出：统一处理（发射决策归监控循环——按当前最优路径重拉，不拆 P2P 流程） */
     private void onServerExit() {
+        micLinkUp = false; // 【4A-4】链路拆除：MicMonitor 触发放行关闭（0xF1 影子由 FSM 复位）
         String tail;
         synchronized (serverLogTail) {
             tail = serverLogTail.toString();

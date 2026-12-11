@@ -49,6 +49,18 @@ public final class DeviceMessage {
         return event;
     }
 
+    // ── 【4A-4】0xF1 麦克风联动（server→client，wire 格式 [0xF1][state 1B]；Q-J 带内直通）──
+    // state 常量值与 common 模块 Protocol.MIC_ACTIVE/MIC_RELEASED 保持一致
+    public static final int TYPE_MIC_STATE = 0xF1;
+    public static final int MIC_ACTIVE = 1, MIC_RELEASED = 0;
+
+    public static DeviceMessage createMicState(int state) {
+        DeviceMessage event = new DeviceMessage();
+        event.type = TYPE_MIC_STATE;
+        event.id = state; // 复用 id 字段承载 1 字节 state
+        return event;
+    }
+
     public int getId() {
         return id;
     }

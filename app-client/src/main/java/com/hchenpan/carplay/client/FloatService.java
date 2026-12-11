@@ -158,6 +158,15 @@ public class FloatService extends Service {
         createFloatingPanel();
         prefs = getSharedPreferences("floatui", MODE_PRIVATE);
         dockSide = prefs.getInt("dockSide", SIDE_RIGHT);
+        // 【4A-4】车机语音助手反向避让（专家红线四）：自身唤醒录音 → 投屏音 10% Ducking
+        micDuckMonitor = new com.hchenpan.carplay.client.audio.MicDuckMonitor(
+                getApplicationContext(), ducked -> {
+            com.hchenpan.carplay.client.audio.OpusAudioPlayer ap = audioPlayer;
+            if (ap != null) {
+                ap.setGain(ducked ? 0.1f : 1.0f);
+            }
+        });
+        micDuckMonitor.register();
         autoBlackout = prefs.getBoolean("autoBlackout", false); // P17（2026-12-06）：默认关——MTK 息屏(0xa)触发 SurfaceEncoder fatal → server 退出 → 会话死（18:3x-19:17 实测），等 server 侧修复后再放开
         floatingParams.x = clampInt(prefs.getInt("panelX", 24), 0, Math.max(screenW - floatingParams.width, 0));
         floatingParams.y = prefs.getInt("panelY", 120);
@@ -203,6 +212,10 @@ public class FloatService extends Service {
         serviceRunning = false; // accept-loop 检测后退出（否则僵尸线程每秒空转报错）
         sInstance = null;
         sStatusListener = null;
+        if (micDuckMonitor != null) { // 【4A-4】避让监听注销（3-7 同款无残留纪律）
+            micDuckMonitor.unregister();
+            micDuckMonitor = null;
+        }
         ConnMgr.killAll();
         ServerSocket lss = logServerSocket;
         if (lss != null) {
@@ -983,6 +996,11 @@ public class FloatService extends Service {
     private com.hchenpan.carplay.client.audio.OpusAudioPlayer audioPlayer;
     private int pendingAudioCodecId = -1; // 分类 peek 消费的 codec id（移交播放器）
 
+    // ──【4A-4】0xF1 联动（mute+AudioFocus）与语音助手 10% Ducking ──
+    private boolean carMicMuted; // 0xF1 车机侧影子：投屏流静音态（主线程 confined）
+    private android.media.AudioFocusRequest micFocusRequest; // 0xF1 ACTIVE 抢的临时独占焦点
+    private com.hchenpan.carplay.client.audio.MicDuckMonitor micDuckMonitor;
+
     /**
      * 自描述分类第二连接：server audio=true 时音频 socket 连接即写 4B codec id
      *（'opus'=0x6f707573 或 00000000=捕获失败标记——Streamer.writeAudioHeader/
@@ -1120,11 +1138,13 @@ public class FloatService extends Service {
                         }
                         startControlReader(control.getInputStream());
                         ensureOutboundSender();
+                        restoreMicStateOnSessionBoundary("新会话建立"); // 【4A-4】断链兜底（Q-J）
                         decodeLoop(parser, currentSurface);
                         closeQuietly(video);
                         closeQuietly(control);
                         controlOut = null;
                         stopAudioPlayer(); // 【4A-1】会话收尾连音频链
+                        restoreMicStateOnSessionBoundary("会话收尾"); // 【4A-4】断链兜底（Q-J）
                         outbound.clear(); // 丢弃旧连接残留包（防重连瞬间幽灵点击）
                         notifyStatus("连接断开，等待重连", false);
                     } catch (Exception e) {
@@ -1137,6 +1157,7 @@ public class FloatService extends Service {
                         closeQuietly(control);
                         controlOut = null;
                         stopAudioPlayer(); // 【4A-1】异常收尾连音频链
+                        restoreMicStateOnSessionBoundary("会话异常收尾"); // 【4A-4】断链兜底（Q-J）
                         outbound.clear();
                         if (!serviceRunning) {
                             return;
@@ -1390,6 +1411,69 @@ public class FloatService extends Service {
         outbound.offer(pkt);
     }
 
+    // ──【4A-4】0xF1 双重动作（专家红线三）与断链兜底恢复（Q-J）──
+
+    /**
+     * 0xF1 ACTIVE/RELEASED 处理（主线程）：投屏流硬件静音（setMuted，PCM 流与水位线照常推进，
+     * 恢复零堆积）+ AudioFocus GAIN_TRANSIENT 临时独占（车机本地音乐系统级自动暂停/无缝恢复）。
+     */
+    private void handleHostMicState(boolean active) {
+        if (active == carMicMuted) {
+            Diag.bp("H-MIC.重复忽略", "state=" + (active ? "ACTIVE" : "RELEASED") + "（影子已一致）");
+            return;
+        }
+        carMicMuted = active;
+        if (audioPlayer != null) {
+            audioPlayer.setMuted(active);
+        }
+        android.media.AudioManager am = (android.media.AudioManager) getSystemService(Context.AUDIO_SERVICE);
+        if (am == null) {
+            return;
+        }
+        if (active) {
+            if (micFocusRequest == null) {
+                micFocusRequest = new android.media.AudioFocusRequest.Builder(
+                        android.media.AudioManager.AUDIOFOCUS_GAIN_TRANSIENT)
+                        .setAudioAttributes(new android.media.AudioAttributes.Builder()
+                                .setUsage(android.media.AudioAttributes.USAGE_VOICE_COMMUNICATION)
+                                .setContentType(android.media.AudioAttributes.CONTENT_TYPE_SPEECH)
+                                .build())
+                        .setOnAudioFocusChangeListener(focus ->
+                                Diag.bp("H-MIC.焦点变化", "focusChange=" + focus))
+                        .build();
+            }
+            int r = am.requestAudioFocus(micFocusRequest);
+            Diag.bp("H-MIC.静音+抢焦点", "0xF1 ACTIVE → setMuted(true)+requestAudioFocus=" + r
+                    + "（车机音乐秒停；<30ms 目标，漏声不进手机麦）");
+        } else {
+            if (micFocusRequest != null) {
+                am.abandonAudioFocusRequest(micFocusRequest);
+                Diag.bp("H-MIC.恢复+放焦点", "0xF1 RELEASED → setMuted(false)+abandonAudioFocus"
+                        + "（车机音乐无缝恢复，时机误差<1s）");
+            }
+        }
+    }
+
+    /**
+     * 断链/重建兜底（Q-J）：会话建立与拆除锚点强制回未静音态 + 释放焦点——防断链后车机
+     * 永远静音。静音自愈有缺口：新会话 audio=false 时无新播放器实例（muted 语义随旧实例
+     * 消失但影子仍 true），故显式复位影子 + 焦点双保险。
+     */
+    private void restoreMicStateOnSessionBoundary(String where) {
+        if (carMicMuted || micFocusRequest != null) {
+            android.media.AudioManager am =
+                    (android.media.AudioManager) getSystemService(Context.AUDIO_SERVICE);
+            if (am != null && micFocusRequest != null) {
+                am.abandonAudioFocusRequest(micFocusRequest);
+            }
+            if (audioPlayer != null) {
+                audioPlayer.setMuted(false);
+            }
+            Diag.bp("H-MIC.兜底恢复", where + " → unmute+abandonAudioFocus（断链防永久静音）");
+        }
+        carMicMuted = false;
+    }
+
     private void startControlReader(InputStream in) {
         Thread t = new Thread(() -> {
             try {
@@ -1410,6 +1494,16 @@ public class FloatService extends Service {
                                 hostScreenOn = true;
                             } // FAIL(result=2) 保留乐观值
                             notifyStatus("0xF2 回报: " + (result == 0 ? "息屏 OK" : result == 1 ? "亮屏 OK" : "FAIL"), true);
+                            break;
+                        }
+                        case 0xF1: { // 【4A-4】[0xF1][state 1B]：手机录音激活/释放（wire 同 common Protocol.TYPE_MIC_STATE）
+                            // 必须先于 server 首发 0xF1 上线：default 分支会杀整个 control-reader
+                            // 线程（0xF2 回报/剪贴板全失联），此处为预存陷阱的堵点
+                            int state = in.read();
+                            final boolean active = state == 1;
+                            Diag.bp("H-MIC.收到0xF1", "state=" + (active ? "ACTIVE(1)" : "RELEASED(0)")
+                                    + "（reader 线程→主线程处理）");
+                            mainHandler.post(() -> handleHostMicState(active));
                             break;
                         }
                         case 0: { // TYPE_CLIPBOARD: [4B 大端长度][UTF-8 文本]——手机剪贴板同步至车机

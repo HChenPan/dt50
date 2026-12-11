@@ -40,6 +40,10 @@ public class DeviceMessageWriter {
                 buffer.put((byte) msg.getId());
                 output.write(rawBuffer, 0, buffer.position());
                 break;
+            case DeviceMessage.TYPE_MIC_STATE: // 【4A-4】[0xF1][state]（2 字节定长，Q-J 带内直通）
+                buffer.put((byte) msg.getId());
+                output.write(rawBuffer, 0, buffer.position());
+                break;
             default:
                 Ln.w("Unknown device message: " + msg.getType());
                 break;

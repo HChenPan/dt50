@@ -194,6 +194,7 @@ public class ScoSessionControllerTest {
         skipTransient(c);
         assertFalse(c.onPcmFrame(frame(300), 320)); // 默认阈值 150：300 高
         c.setEnergyThreshold(5000);                  // 3-5 实测校准入口
+        assertEquals("getter 反映当前生效阈值", 5000, c.getEnergyThreshold());
         assertFalse(c.onPcmFrame(frame(300), 320)); // 阈值上调后 300 低 → streak 清零
         c.setEnergyThreshold(150);
         assertFalse(c.onPcmFrame(frame(300), 320));

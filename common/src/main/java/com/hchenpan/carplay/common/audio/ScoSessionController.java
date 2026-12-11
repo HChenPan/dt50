@@ -201,6 +201,11 @@ public final class ScoSessionController {
         this.energyThreshold = threshold;
     }
 
+    /** 当前生效的能量阈值（诊断日志用；定版 600=2026-12-11 批次 2 校准，4B 实车重标定）。 */
+    public synchronized int getEnergyThreshold() {
+        return energyThreshold;
+    }
+
     public synchronized State getState() {
         return state;
     }
