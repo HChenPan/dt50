@@ -91,10 +91,9 @@ public class FloatService extends Service {
     private static final int SIDE_LEFT = 0, SIDE_RIGHT = 1;
     private static final int TAB_W_DP = 24, TAB_H_DP = 96, EDGE_SNAP_DP = 48, TAB_DIM_DELAY_MS = 3000;
     private int panelState = STATE_NONE;
-    // 【4B-2 交互】悬浮窗宽度档位（= screenW × 档位，比例锁定由 AspectRatioSurfaceView 保证；
-    // prefs 持久化跨重启）+ 固定拖手（屏幕边缘常驻，点击切换 悬浮窗↔全屏）
-    private static final float[] PANEL_SCALES = {0.4f, 0.6f, 0.8f};
-    private int panelScaleIdx = 1; // 默认 0.6 = 历史行为
+    // 【4B-2 交互】悬浮窗宽度（= screenW × panelWidthRatio，比例锁定由 AspectRatioSurfaceView
+    // 保证；拖拽边角连续调整，prefs 持久化跨重启）+ 全局唯一把手（悬浮窗/全屏两模式常驻）
+    private float panelWidthRatio = 0.6f; // 默认 0.6 = 历史行为
     private volatile boolean panelDetached; // 全屏模式：面板窗口已真移除（多屏防泄漏，2026-12-11 用户裁定）
     private int dockSide = SIDE_RIGHT;
     /** dock 时暂停了推流（0xF4）标记：仅"贴边且无全屏活动"时为 true */
@@ -163,7 +162,7 @@ public class FloatService extends Service {
         wm = (WindowManager) getSystemService(WINDOW_SERVICE);
         screenW = getResources().getDisplayMetrics().widthPixels;
         prefs = getSharedPreferences("floatui", MODE_PRIVATE);
-        panelScaleIdx = clampInt(prefs.getInt("panelScaleIdx", 1), 0, PANEL_SCALES.length - 1);
+        panelWidthRatio = prefs.getFloat("panelWidthRatio", 0.6f);
 
         if (!Settings.canDrawOverlays(this)) {
             Intent i = new Intent(Settings.ACTION_MANAGE_OVERLAY_PERMISSION,
@@ -309,6 +308,8 @@ public class FloatService extends Service {
     private long lastTapAt;
     private float lastTapX, lastTapY;
     private boolean suppressTouch;
+    private float resizeStartX; // 【4B-2 交互】拖拽调宽起点
+    private int resizeStartW;
 
     public static void sendDisplayPowerSignal(boolean on) {
         FloatService inst = sInstance;
@@ -565,7 +566,13 @@ public class FloatService extends Service {
         bar.addView(autoBlackoutBtn);
         bar.addView(barButton("息", v -> sendPowerInternal(false)));
         bar.addView(barButton("亮", v -> trySendScreenOn("panel-btn"))); // 【4B-2 规则 B】
-        bar.addView(barButton("大小", v -> cyclePanelSize())); // 【4B-2 交互】宽度档位循环（比例锁定，prefs 持久化）
+        TextView resizeGrip = new TextView(this);
+        resizeGrip.setText("⟷");
+        resizeGrip.setTextColor(Color.rgb(255, 200, 100));
+        resizeGrip.setTextSize(12f);
+        resizeGrip.setPadding(8, 8, 8, 8);
+        resizeGrip.setOnTouchListener(panelResizeListener()); // 【4B-2 交互】拖拽连续调宽（比例锁定）
+        bar.addView(resizeGrip);
         bar.addView(barButton("✕", v -> {
             removeFloatingPanel();
             stopSelf();
@@ -610,7 +617,7 @@ public class FloatService extends Service {
                 LinearLayout.LayoutParams.MATCH_PARENT, LinearLayout.LayoutParams.WRAP_CONTENT));
 
         floatingParams = new WindowManager.LayoutParams(
-                (int) (screenW * PANEL_SCALES[panelScaleIdx]), WindowManager.LayoutParams.WRAP_CONTENT,
+                (int) (screenW * panelWidthRatio), WindowManager.LayoutParams.WRAP_CONTENT,
                 WindowManager.LayoutParams.TYPE_APPLICATION_OVERLAY,
                 WindowManager.LayoutParams.FLAG_NOT_TOUCH_MODAL
                         | WindowManager.LayoutParams.FLAG_NOT_FOCUSABLE
@@ -834,8 +841,9 @@ public class FloatService extends Service {
         panelDetached = true;
         panelState = STATE_DOCKED; // 语义 = 面板不可见
         savePanelPrefs();
-        removeTab(); // overlay 把手在多屏 Activity 上不保证可见 → 全屏用 Activity 内边缘条
-        Diag.bp("H-CAM.面板移除", "全屏模式 → 面板窗口真移除（多屏防泄漏）");
+        // 【4B-2 交互】全局唯一把手：overlay 把手在全屏模式保持常驻（TYPE_APPLICATION_OVERLAY
+        // 高于应用窗口）——不随面板移除，任何模式都有且仅有一个切换把手
+        Diag.bp("H-CAM.面板移除", "全屏模式 → 面板窗口真移除（多屏防泄漏），全局把手常驻");
     }
 
     /** 悬浮窗模式回归：面板窗口重新挂载（surfaceCreated 自动回落渲染面）。 */
@@ -851,26 +859,38 @@ public class FloatService extends Service {
         }
     }
 
-    /** 【4B-2 交互】悬浮窗宽度档位循环（比例由 AspectRatioSurfaceView 锁定；档位 prefs 持久化）。 */
-    private void cyclePanelSize() {
-        panelScaleIdx = (panelScaleIdx + 1) % PANEL_SCALES.length;
-        prefs.edit().putInt("panelScaleIdx", panelScaleIdx).apply();
-        applyPanelSize();
-        Diag.bp("H-CAM.面板缩放", "档位=" + panelScaleIdx + " 宽=" + floatingParams.width
-                + "px（screenW×" + PANEL_SCALES[panelScaleIdx] + "）");
-    }
-
-    /** 应用当前档位宽度 + 屏内钳制（高度由 AspectRatioSurfaceView 按视频比例自适应）。 */
-    private void applyPanelSize() {
-        if (floatingPanel == null || floatingParams == null) {
-            return;
-        }
-        floatingParams.width = (int) (screenW * PANEL_SCALES[panelScaleIdx]);
-        clampPanelOnScreen();
-        try {
-            wm.updateViewLayout(floatingPanel, floatingParams);
-        } catch (Exception ignored) {
-        }
+    /**
+     * 【4B-2 交互】拖拽连续调宽（用户裁定：不做固定档位）：锚定面板左缘，拖动改右缘；
+     * 比例由 AspectRatioSurfaceView 锁定不变形；松手持久化（prefs 跨重启）。
+     */
+    private View.OnTouchListener panelResizeListener() {
+        return (v, e) -> {
+            switch (e.getActionMasked()) {
+                case MotionEvent.ACTION_DOWN:
+                    resizeStartX = e.getRawX();
+                    resizeStartW = floatingParams.width;
+                    return true;
+                case MotionEvent.ACTION_MOVE:
+                    int newW = (int) (resizeStartW + (e.getRawX() - resizeStartX));
+                    newW = clampInt(newW, (int) (screenW * 0.3f), screenW - floatingParams.x);
+                    if (newW != floatingParams.width) {
+                        floatingParams.width = newW;
+                        try {
+                            wm.updateViewLayout(floatingPanel, floatingParams);
+                        } catch (Exception ignored) {
+                        }
+                    }
+                    return true;
+                case MotionEvent.ACTION_UP:
+                    panelWidthRatio = (float) floatingParams.width / screenW;
+                    prefs.edit().putFloat("panelWidthRatio", panelWidthRatio).apply();
+                    Diag.bp("H-CAM.面板缩放", "宽=" + floatingParams.width + "px（"
+                            + String.format("%.0f", panelWidthRatio * 100) + "% 屏宽，已持久化）");
+                    return true;
+                default:
+                    return false;
+            }
+        };
     }
 
     private void doExpand() {

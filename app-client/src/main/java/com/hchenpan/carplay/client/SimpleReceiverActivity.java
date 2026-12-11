@@ -122,21 +122,8 @@ public class SimpleReceiverActivity extends Activity {
         videoArea.addView(surfaceView, new FrameLayout.LayoutParams(
                 FrameLayout.LayoutParams.WRAP_CONTENT, FrameLayout.LayoutParams.WRAP_CONTENT,
                 Gravity.CENTER));
-        // 【4B-2 交互】全屏模式边缘条（固定拖手）：overlay 把手在多屏车机上不保证覆盖本
-        // Activity 显示器——Activity 内自绘把手保真可见；点击回悬浮窗
-        View edgeHandle = new View(this);
-        android.graphics.drawable.GradientDrawable handleBg = new android.graphics.drawable.GradientDrawable();
-        handleBg.setCornerRadius(10 * getResources().getDisplayMetrics().density);
-        handleBg.setColor(0xCC2E7D32);
-        edgeHandle.setBackground(handleBg);
-        edgeHandle.setOnClickListener(v -> {
-            FloatService.exitFullscreenToPanel();
-            SimpleReceiverActivity.moveBackIfUp();
-        });
-        videoArea.addView(edgeHandle, new FrameLayout.LayoutParams(
-                (int) (14 * getResources().getDisplayMetrics().density),
-                (int) (96 * getResources().getDisplayMetrics().density),
-                Gravity.END | Gravity.CENTER_VERTICAL));
+        // 【4B-2 交互】模式切换把手 = FloatService 全局 overlay 把手（悬浮窗/全屏两模式常驻，
+        // 全局唯一）；本 Activity 内不再自绘边缘条（避免双把手）
         root.addView(videoArea, new LinearLayout.LayoutParams(
                 LinearLayout.LayoutParams.MATCH_PARENT, 0, 1f));
 
