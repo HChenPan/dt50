@@ -95,6 +95,7 @@ public class FloatService extends Service {
     // prefs 持久化跨重启）+ 固定拖手（屏幕边缘常驻，点击切换 悬浮窗↔全屏）
     private static final float[] PANEL_SCALES = {0.4f, 0.6f, 0.8f};
     private int panelScaleIdx = 1; // 默认 0.6 = 历史行为
+    private volatile boolean panelDetached; // 全屏模式：面板窗口已真移除（多屏防泄漏，2026-12-11 用户裁定）
     private int dockSide = SIDE_RIGHT;
     /** dock 时暂停了推流（0xF4）标记：仅"贴边且无全屏活动"时为 true */
     private boolean videoPausedByDock;
@@ -414,11 +415,25 @@ public class FloatService extends Service {
         }
     }
 
-    /** 唤出面板：贴边把手态滑入展开；无窗口态直接展开（服务重启后首次召唤） */
+    /** 唤出面板：贴边把手态滑入展开；无窗口态直接展开（服务重启后首次召唤）。 */
     public static void showFloatingPanel() {
         FloatService inst = sInstance;
         if (inst != null) {
-            inst.mainHandler.post(inst::doExpand);
+            inst.mainHandler.post(() -> {
+                inst.attachPanelIfRemoved();
+                inst.doExpand();
+            });
+        }
+    }
+
+    /** 【4B-2 交互】全屏模式边缘条回调：面板重新挂载 + 展开（渲染面落回面板）。 */
+    public static void exitFullscreenToPanel() {
+        FloatService inst = sInstance;
+        if (inst != null) {
+            inst.mainHandler.post(() -> {
+                inst.attachPanelIfRemoved();
+                inst.doExpand();
+            });
         }
     }
 
@@ -435,9 +450,10 @@ public class FloatService extends Service {
         if (newSurface != null) {
             activitySurface = newSurface;
             currentSurface = newSurface;
-            // 全屏面接管渲染：面板收起为贴边把手（常驻可点回）；贴边暂停过的推流此时恢复
+            // 全屏面接管渲染：【多屏裁定】面板窗口真移除（贴边负坐标隐藏在多屏车机会泄漏到
+            // 第二屏——用户实证）；把手由全屏 Activity 内边缘条承担；暂停过的推流此时恢复
             resumeVideoIfPaused();
-            doDock(nearestSide());
+            detachPanelForFullscreen();
         } else {
             // null：Activity 的 surface 销毁。
             // EXPANDED 面板在场 → 回落面板渲染；DOCKED/NONE（把手态/无窗口）→ 保持暂停静默，点把手回面板
@@ -776,27 +792,62 @@ public class FloatService extends Service {
 
     /** 展开（doc/03 expand）：把手移除 → 面板滑入（surface 恒活，仅解除触控屏蔽）→ 渲染目标重指向 → 恢复推流。 */
     /**
-     * 【4B-2 交互】固定拖手切换（悬浮窗↔全屏）：面板展开态 → 收起+拉起全屏 Activity；
-     * 贴边/隐藏态 → 展开面板+全屏退后台（渲染面经 setOutputSurface 无缝换面）。
+     * 【4B-2 交互】固定拖手切换（悬浮窗↔全屏）：面板展开态 → 真移除面板窗口+拉起全屏
+     * Activity（把手由 Activity 内边缘条承担）；全屏态 → 面板重新挂载+全屏退后台。
      */
     private void toggleFloatFullscreen() {
         if (panelState == STATE_ANIMATING) {
             return; // 动画中防抖
         }
         if (panelState == STATE_EXPANDED) {
-            doDock(dockSide);
             Surface a = activitySurface;
             if (a != null && a.isValid()) {
-                switchRenderSurface(a); // 显式切回全屏渲染面（面板 detach 后 surfaceCreated 不重触发）
+                switchRenderSurface(a); // 切渲染面（内部自动真移除面板窗口）
+            } else {
+                detachPanelForFullscreen(); // 首次进入（无 Activity surface）：直接移除面板
             }
             Intent i = new Intent(this, SimpleReceiverActivity.class);
             i.addFlags(Intent.FLAG_ACTIVITY_NEW_TASK | Intent.FLAG_ACTIVITY_SINGLE_TOP);
             startActivity(i);
             Diag.bp("H-CAM.拖手切换", "悬浮窗 → 全屏");
         } else {
+            attachPanelIfRemoved();
             doExpand();
+            showTab(dockSide);
             SimpleReceiverActivity.moveBackIfUp(); // 全屏退后台（悬浮窗浮于桌面）
             Diag.bp("H-CAM.拖手切换", "全屏/隐藏 → 悬浮窗");
+        }
+    }
+
+    /**
+     * 【多屏裁定】全屏模式下面板窗口真移除：贴边负坐标隐藏在多屏车机会泄漏到第二屏
+     * （2026-12-11 用户实证）。真移除后把手由全屏 Activity 内边缘条承担。
+     */
+    private void detachPanelForFullscreen() {
+        if (panelDetached || floatingPanel == null || floatingPanel.getParent() == null) {
+            return;
+        }
+        try {
+            wm.removeView(floatingPanel);
+        } catch (Exception ignored) {
+        }
+        panelDetached = true;
+        panelState = STATE_DOCKED; // 语义 = 面板不可见
+        savePanelPrefs();
+        removeTab(); // overlay 把手在多屏 Activity 上不保证可见 → 全屏用 Activity 内边缘条
+        Diag.bp("H-CAM.面板移除", "全屏模式 → 面板窗口真移除（多屏防泄漏）");
+    }
+
+    /** 悬浮窗模式回归：面板窗口重新挂载（surfaceCreated 自动回落渲染面）。 */
+    private void attachPanelIfRemoved() {
+        if (panelDetached && floatingPanel != null) {
+            try {
+                wm.addView(floatingPanel, floatingParams);
+                panelDetached = false;
+                panelState = STATE_DOCKED;
+                Diag.bp("H-CAM.面板回归", "悬浮窗模式 → 面板窗口重新挂载");
+            } catch (Exception ignored) {
+            }
         }
     }
 
@@ -985,6 +1036,7 @@ public class FloatService extends Service {
             wm.removeView(floatingPanel);
         }
         removeTab();
+        panelDetached = false;
         panelState = STATE_NONE;
     }
 
