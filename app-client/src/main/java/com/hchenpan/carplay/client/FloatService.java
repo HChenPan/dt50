@@ -98,6 +98,13 @@ public class FloatService extends Service {
     private boolean autoBlackout;
     private boolean autoBlackoutSent; // 每条连接仅触发一次
     private View autoBlackoutBtn;
+
+    // ──【4B-2】息屏/恢复状态机（专家两条编码细节：首帧精确埋点 + 互斥防抖）──
+    private final java.util.concurrent.atomic.AtomicBoolean awaitingFirstFrameAfterResume =
+            new java.util.concurrent.atomic.AtomicBoolean(false); // 恢复后首帧 CAS 闸（恰一次锚点）
+    private volatile long resumeT0;                // 恢复动作单调时钟基准（elapsedRealtime）
+    private volatile long lastScreenOnCmdTs;       // 亮屏指令防连击节流（规则 B，250ms）
+    private boolean f4CompoundEnabled;             // 0xF4 复合策略开关（4B-1 分支 a 定版默认关，预留）
     /** 贴边态心跳（doc/03 开放点）：暂停态周期写探测包，促使死连接尽快暴露（读线程收尾→把手置灰） */
     private final Runnable dockWatchdog = new Runnable() {
         @Override
@@ -158,6 +165,9 @@ public class FloatService extends Service {
         createFloatingPanel();
         prefs = getSharedPreferences("floatui", MODE_PRIVATE);
         dockSide = prefs.getInt("dockSide", SIDE_RIGHT);
+        // 【4B-2 红线 3】息屏影子自 prefs 恢复：物理息屏态存于 SurfaceFlinger 层（跨进程持久、
+        // 无查询 API），prefs 是车机侧唯一跨重启真源——否则车机重启后影子默认"亮屏"与物理息屏分歧
+        hostScreenOn = prefs.getBoolean("hostScreenOn", true);
         // 【4A-4】车机语音助手反向避让（专家红线四）：自身唤醒录音 → 投屏音 10% Ducking
         micDuckMonitor = new com.hchenpan.carplay.client.audio.MicDuckMonitor(
                 getApplicationContext(), ducked -> {
@@ -300,6 +310,48 @@ public class FloatService extends Service {
     private void sendPowerInternal(boolean on) {
         enqueuePacket(Protocol.setDisplayPower(on));
         hostScreenOn = on;
+        // 【4B-2 红线 3 完整闭环】息屏影子持久化到 prefs：物理息屏态存于 SurfaceFlinger 层
+        // （跨进程持久、无查询 API——PowerManager/Display state 恒报 ON，4B-1 实测），车机影子
+        // 是唯一可靠真源，必须活过服务重启（D1：状态源生命周期 ≥ 观察者）。
+        if (prefs != null) {
+            prefs.edit().putBoolean("hostScreenOn", on).apply();
+        }
+    }
+
+    // ──【4B-2】恢复序列与首帧埋点（doc/51 + 专家两细节）──
+
+    /** 恢复后首帧观察闸开启（t0 基准；解码线程首帧渲染时 CAS 锚点恰发一次）。 */
+    private void beginResumeWatch() {
+        resumeT0 = android.os.SystemClock.elapsedRealtime();
+        awaitingFirstFrameAfterResume.set(true);
+    }
+
+    /**
+     * 亮屏恢复序列（专家规则 B，顺序严格锁死）：①type=10 NORMAL（先恢复显示总线与
+     * SurfaceFlinger 合成管线）→ ②0xF4[0]（仅复合策略启用时，默认关留位）→ ③0xF3
+     * （最后注入，防黑屏态吐全黑 IDR）。250ms 防连击节流防指令队列乱序。
+     */
+    private void trySendScreenOn(String scenario) {
+        long now = android.os.SystemClock.elapsedRealtime();
+        if (now - lastScreenOnCmdTs < 250) {
+            return; // 防连击节流
+        }
+        lastScreenOnCmdTs = now;
+        sendPowerInternal(true); // ①
+        if (f4CompoundEnabled) {
+            enqueuePacket(Protocol.setVideoPaused(false)); // ②（复合策略启用时）
+        }
+        enqueuePacket(Protocol.requestIdr()); // ③
+        beginResumeWatch();
+        Diag.bp("H-CAM.亮屏序列", "scenario=" + scenario + " → NORMAL→0xF3（顺序锁死）+ 首帧观察闸开启");
+    }
+
+    /** 【4B-2/B-2】首帧渲染精确时戳（解码线程于 releaseOutputBuffer(true) 成功处调用，CAS 恰一次）。 */
+    private void onFrameRenderedAfterResume() {
+        if (awaitingFirstFrameAfterResume.compareAndSet(true, false)) {
+            Diag.bp("RESUME_FIRST_FRAME",
+                    "dt=" + (android.os.SystemClock.elapsedRealtime() - resumeT0) + "ms");
+        }
     }
 
     /**
@@ -318,7 +370,7 @@ public class FloatService extends Service {
                 lastTapX = e.getRawX();
                 lastTapY = e.getRawY();
                 if (dbl) {
-                    sendPowerInternal(true);
+                    trySendScreenOn("double-tap-wake"); // 【4B-2 规则 B】亮屏序列+防连击
                     clog("双击唤醒被控端屏幕");
                 }
                 break;
@@ -387,6 +439,7 @@ public class FloatService extends Service {
             videoPausedByDock = false;
             enqueuePacket(Protocol.setVideoPaused(false));
             enqueuePacket(Protocol.requestIdr());
+            beginResumeWatch(); // 【4B-2/B-2】dock-resume 首帧观察闸
             clog("恢复推流（贴边暂停解除）");
         }
     }
@@ -479,7 +532,7 @@ public class FloatService extends Service {
         applyAutoBlackoutColor();
         bar.addView(autoBlackoutBtn);
         bar.addView(barButton("息", v -> sendPowerInternal(false)));
-        bar.addView(barButton("亮", v -> sendPowerInternal(true)));
+        bar.addView(barButton("亮", v -> trySendScreenOn("panel-btn"))); // 【4B-2 规则 B】
         bar.addView(barButton("✕", v -> {
             removeFloatingPanel();
             stopSelf();
@@ -706,6 +759,7 @@ public class FloatService extends Service {
             videoPausedByUs = false;
             enqueuePacket(Protocol.setVideoPaused(false));
             enqueuePacket(Protocol.requestIdr());
+            beginResumeWatch(); // 【4B-2/B-2】expand 恢复首帧观察闸
         }
         if (floatingPanel == null) {
             return; // 悬浮窗权限缺失早退路径：面板未创建
@@ -1139,6 +1193,14 @@ public class FloatService extends Service {
                         startControlReader(control.getInputStream());
                         ensureOutboundSender();
                         restoreMicStateOnSessionBoundary("新会话建立"); // 【4A-4】断链兜底（Q-J）
+                        // 【4B-2 红线 3】重拉息屏影子对齐（D1 经验复用）：物理息屏在 SurfaceFlinger 层
+                        // 跨 app_process 持久（4B-1 实测），而新 server 进程内状态未知——若车机影子
+                        // =息屏则补发 type=10 OFF 重申（幂等对齐，防"推流已恢复但息屏状态漂移"）；
+                        // 影子=亮屏（用户已唤醒）则无需动作。
+                        if (!hostScreenOn) {
+                            enqueuePacket(Protocol.setDisplayPower(false));
+                            Diag.bp("H-CAM.息屏对齐", "新会话建立 + 影子=息屏 → 重申 type=10 OFF（红线 3）");
+                        }
                         decodeLoop(parser, currentSurface);
                         closeQuietly(video);
                         closeQuietly(control);
@@ -1308,6 +1370,7 @@ public class FloatService extends Service {
                         }
                         try {
                             c.releaseOutputBuffer(outIdx, true);
+                            onFrameRenderedAfterResume(); // 【4B-2/B-2】恢复后首帧精确时戳（CAS 恰一次）
                             // 自动息屏（doc/08）：连接后首帧渲染完成即触发（每条连接一次，开关见"自息"）
                             if (autoBlackout && !autoBlackoutSent) {
                                 autoBlackoutSent = true;
@@ -1319,7 +1382,10 @@ public class FloatService extends Service {
                             if (!syncRenderTarget(c)) {
                                 try { c.releaseOutputBuffer(outIdx, false); } catch (Exception ignored) {}
                             } else {
-                                try { c.releaseOutputBuffer(outIdx, true); } catch (Exception ignored) {}
+                                try {
+                                    c.releaseOutputBuffer(outIdx, true);
+                                    onFrameRenderedAfterResume(); // 回落重渲染路径同计首帧
+                                } catch (Exception ignored) {}
                             }
                         }
                     }
@@ -1708,7 +1774,7 @@ public class FloatService extends Service {
                     clog("PC: 息屏");
                     break;
                 case "screen_on":
-                    sendPowerInternal(true);
+                    trySendScreenOn("cmd-screen-on"); // 【4B-2 规则 B】亮屏序列+防连击
                     clog("PC: 亮屏");
                     break;
                 case "audiodrop":

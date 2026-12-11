@@ -196,4 +196,17 @@ public class ProtocolTest {
         assertEquals(1, Protocol.MIC_ACTIVE);
         assertEquals(0, Protocol.MIC_RELEASED);
     }
+
+    @Test
+    public void screenPowerIdrPause_wireConstantsLocked() {
+        // 【4B-2】息屏/IDR/暂停常量锁定：车机 trySendScreenOn 顺序（NORMAL→0xF3）、
+        // 息屏对齐（type=10 OFF）、0xF4 复合策略开关均按此值硬编码，多端必须一致
+        assertEquals(10, Protocol.TYPE_SET_SCREEN_POWER_MODE);
+        assertEquals(0, Protocol.POWER_MODE_OFF);
+        assertEquals(2, Protocol.POWER_MODE_NORMAL);
+        assertEquals((byte) 0xF3, Protocol.TYPE_REQUEST_IDR);
+        assertEquals((byte) 0xF4, Protocol.TYPE_VIDEO_PAUSE);
+        assertEquals(1, Protocol.VIDEO_PAUSED);
+        assertEquals(0, Protocol.VIDEO_RESUMED);
+    }
 }
