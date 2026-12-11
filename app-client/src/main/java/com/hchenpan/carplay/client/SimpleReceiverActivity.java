@@ -35,6 +35,16 @@ public class SimpleReceiverActivity extends Activity {
     private volatile int videoW, videoH;
     private long lastMoveAt, lastDbgAt;
 
+    private static volatile SimpleReceiverActivity live;
+
+    /** 【4B-2 交互】服务侧固定拖手切换：全屏退后台（悬浮窗模式，渲染面无缝落回面板）。 */
+    public static void moveBackIfUp() {
+        SimpleReceiverActivity a = live;
+        if (a != null) {
+            a.moveTaskToBack(true);
+        }
+    }
+
     /**
      * 定位权限两步递进申请（2026-12-04 专家铁律）：
      * Android 11+ 把 ACCESS_FINE_LOCATION 与 ACCESS_BACKGROUND_LOCATION 放同一数组
@@ -86,7 +96,12 @@ public class SimpleReceiverActivity extends Activity {
         // 服务是唯一网络/解码持有者：确保它已启动（Activity 只是渲染/触控外壳）
         startForegroundService(new Intent(this, FloatService.class));
 
-        FrameLayout root = new FrameLayout(this);
+        live = this;
+        // 【4B-2 交互】竖向布局：视频区(weight 1) + 控件条——画面按比例 letterbox 于视频区内，
+        // 不再被底部按钮遮挡（用户裁定：画面避让按钮，比例不变）
+        LinearLayout root = new LinearLayout(this);
+        root.setOrientation(LinearLayout.VERTICAL);
+        FrameLayout videoArea = new FrameLayout(this);
         surfaceView = new AspectRatioSurfaceView(this);
         surfaceView.getHolder().addCallback(new android.view.SurfaceHolder.Callback() {
             @Override
@@ -104,35 +119,30 @@ public class SimpleReceiverActivity extends Activity {
                 FloatService.setRenderTarget(null);
             }
         });
-        root.addView(surfaceView, new FrameLayout.LayoutParams(
+        videoArea.addView(surfaceView, new FrameLayout.LayoutParams(
                 FrameLayout.LayoutParams.WRAP_CONTENT, FrameLayout.LayoutParams.WRAP_CONTENT,
                 Gravity.CENTER));
+        root.addView(videoArea, new LinearLayout.LayoutParams(
+                LinearLayout.LayoutParams.MATCH_PARENT, 0, 1f));
 
         LinearLayout controls = new LinearLayout(this);
         controls.setOrientation(LinearLayout.HORIZONTAL);
+        controls.setGravity(Gravity.CENTER_HORIZONTAL);
         LinearLayout.LayoutParams bp = new LinearLayout.LayoutParams(
                 LinearLayout.LayoutParams.WRAP_CONTENT, LinearLayout.LayoutParams.WRAP_CONTENT);
-        Button btnFloat = new Button(this);
-        btnFloat.setText("悬浮窗");
-        btnFloat.setAllCaps(false);
-        btnFloat.setOnClickListener(v -> {
-            FloatService.showFloatingPanel();
-            moveTaskToBack(true); // 服务与解码不中断，视频经 setRenderTarget 无缝落回悬浮窗
-        });
+        // 【4B-2 交互】"悬浮窗"按钮移除：屏幕边缘固定拖手为唯一模式切换点
         btnOff = mkBtn("息屏", v -> FloatService.sendDisplayPowerSignal(false));
         btnOn = mkBtn("亮屏", v -> FloatService.sendDisplayPowerSignal(true));
-        controls.addView(btnFloat, bp);
         controls.addView(btnOff, bp);
         controls.addView(btnOn, bp);
-        root.addView(controls, new FrameLayout.LayoutParams(
-                FrameLayout.LayoutParams.WRAP_CONTENT, FrameLayout.LayoutParams.WRAP_CONTENT,
-                Gravity.BOTTOM | Gravity.CENTER_HORIZONTAL));
+        root.addView(controls, new LinearLayout.LayoutParams(
+                LinearLayout.LayoutParams.MATCH_PARENT, LinearLayout.LayoutParams.WRAP_CONTENT));
 
         TextView overlayInfo = new TextView(this);
         overlayInfo.setTextColor(Color.rgb(0, 200, 0));
         overlayInfo.setTextSize(12f);
         overlayInfo.setText("等待被控端连接（27183）…");
-        root.addView(overlayInfo, new FrameLayout.LayoutParams(
+        videoArea.addView(overlayInfo, new FrameLayout.LayoutParams(
                 FrameLayout.LayoutParams.WRAP_CONTENT, FrameLayout.LayoutParams.WRAP_CONTENT,
                 Gravity.TOP | Gravity.CENTER_HORIZONTAL));
         hud = overlayInfo;
@@ -208,6 +218,7 @@ public class SimpleReceiverActivity extends Activity {
     @Override
     protected void onDestroy() {
         FloatService.clearStatusListener(this);
+        live = null;
         super.onDestroy();
     }
 

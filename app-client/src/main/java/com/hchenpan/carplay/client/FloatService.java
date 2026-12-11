@@ -91,6 +91,10 @@ public class FloatService extends Service {
     private static final int SIDE_LEFT = 0, SIDE_RIGHT = 1;
     private static final int TAB_W_DP = 24, TAB_H_DP = 96, EDGE_SNAP_DP = 48, TAB_DIM_DELAY_MS = 3000;
     private int panelState = STATE_NONE;
+    // 【4B-2 交互】悬浮窗宽度档位（= screenW × 档位，比例锁定由 AspectRatioSurfaceView 保证；
+    // prefs 持久化跨重启）+ 固定拖手（屏幕边缘常驻，点击切换 悬浮窗↔全屏）
+    private static final float[] PANEL_SCALES = {0.4f, 0.6f, 0.8f};
+    private int panelScaleIdx = 1; // 默认 0.6 = 历史行为
     private int dockSide = SIDE_RIGHT;
     /** dock 时暂停了推流（0xF4）标记：仅"贴边且无全屏活动"时为 true */
     private boolean videoPausedByDock;
@@ -104,11 +108,12 @@ public class FloatService extends Service {
             new java.util.concurrent.atomic.AtomicBoolean(false); // 恢复后首帧 CAS 闸（恰一次锚点）
     private volatile long resumeT0;                // 恢复动作单调时钟基准（elapsedRealtime）
     private volatile long lastScreenOnCmdTs;       // 亮屏指令防连击节流（规则 B，250ms）
-    private boolean f4CompoundEnabled = true;      // 【4B-2 裁定1】0xF4 复合策略默认开启（息屏联动暂停编码，P17 延迟 fatal 根除；prefs/CMD 可关）
-    private boolean compoundPaused;                // 复合暂停在位标记（息屏优先级高于 dock/us 暂停——恢复延迟至亮屏）
     // ──【4B-2 视频延迟预算门】帧到达→渲染年龄超预算则解码不渲染（防积压丢帧，doc/51）──
     private volatile com.hchenpan.carplay.common.video.VideoLatencyGate videoGate;
     private volatile int videoLatencyBudgetMs = 200; // 默认 200ms（CMD:vl=<ms> 在线调）
+    // 【2026-12-11 用户裁定】息屏≠暂停编码：息屏唯一目的=防手机/车机双屏同显（防操作干扰），
+    // 投影必须连续（车机是主观看屏）。已撤销"息屏→0xF4 暂停"复合策略——P17 延迟 fatal 由
+    // 自愈兜底（server 退出→1s 重拉），不做编码暂停。
     /** 贴边态心跳（doc/03 开放点）：暂停态周期写探测包，促使死连接尽快暴露（读线程收尾→把手置灰） */
     private final Runnable dockWatchdog = new Runnable() {
         @Override
@@ -156,6 +161,8 @@ public class FloatService extends Service {
         startAsForeground(); // FGS 契约：startForegroundService 启动后 5s 内必须 startForeground
         wm = (WindowManager) getSystemService(WINDOW_SERVICE);
         screenW = getResources().getDisplayMetrics().widthPixels;
+        prefs = getSharedPreferences("floatui", MODE_PRIVATE);
+        panelScaleIdx = clampInt(prefs.getInt("panelScaleIdx", 1), 0, PANEL_SCALES.length - 1);
 
         if (!Settings.canDrawOverlays(this)) {
             Intent i = new Intent(Settings.ACTION_MANAGE_OVERLAY_PERMISSION,
@@ -172,8 +179,6 @@ public class FloatService extends Service {
         // 【4B-2 红线 3】息屏影子自 prefs 恢复：物理息屏态存于 SurfaceFlinger 层（跨进程持久、
         // 无查询 API），prefs 是车机侧唯一跨重启真源——否则车机重启后影子默认"亮屏"与物理息屏分歧
         hostScreenOn = prefs.getBoolean("hostScreenOn", true);
-        // 【4B-2 裁定1】复合策略开关持久化（默认开；CMD:f4=on|off 运行时切换）
-        f4CompoundEnabled = prefs.getBoolean("f4Compound", true);
         // 【4A-4】车机语音助手反向避让（专家红线四）：自身唤醒录音 → 投屏音 10% Ducking
         micDuckMonitor = new com.hchenpan.carplay.client.audio.MicDuckMonitor(
                 getApplicationContext(), ducked -> {
@@ -322,16 +327,11 @@ public class FloatService extends Service {
     private void sendPowerInternal(boolean on) {
         enqueuePacket(Protocol.setDisplayPower(on));
         hostScreenOn = on;
-        // 【4B-2 裁定1】0xF4 复合策略（默认开）：息屏同时暂停编码——编码器停喂不崩
-        // （P17 延迟 fatal 根除）+ 省电省带宽；音频通道独立实时（B-4 45min 实证零影响）。
-        if (!on && f4CompoundEnabled) {
-            compoundPaused = true;
-            enqueuePacket(Protocol.setVideoPaused(true));
-            Diag.bp("H-CAM.复合暂停", "息屏 → 0xF4[1] 编码暂停（复合策略，P17 根除）");
-        }
         // 【4B-2 红线 3 完整闭环】息屏影子持久化到 prefs：物理息屏态存于 SurfaceFlinger 层
         // （跨进程持久、无查询 API——PowerManager/Display state 恒报 ON，4B-1 实测），车机影子
         // 是唯一可靠真源，必须活过服务重启（D1：状态源生命周期 ≥ 观察者）。
+        // 【2026-12-11 用户裁定】息屏不联动 0xF4 暂停——投影连续性优先（车机是主观看屏，
+        // 息屏仅为防双屏同显）；P17 延迟 fatal 由 server 自愈兜底。
         if (prefs != null) {
             prefs.edit().putBoolean("hostScreenOn", on).apply();
         }
@@ -357,11 +357,7 @@ public class FloatService extends Service {
         }
         lastScreenOnCmdTs = now;
         sendPowerInternal(true); // ①
-        if (f4CompoundEnabled) {
-            compoundPaused = false;
-            enqueuePacket(Protocol.setVideoPaused(false)); // ②（复合策略启用时）
-        }
-        enqueuePacket(Protocol.requestIdr()); // ③
+        enqueuePacket(Protocol.requestIdr()); // ② 0xF3 秒开（息屏不暂停编码——0xF4[0] 无需）
         beginResumeWatch();
         Diag.bp("H-CAM.亮屏序列", "scenario=" + scenario + " → NORMAL→0xF3（顺序锁死）+ 首帧观察闸开启");
     }
@@ -457,11 +453,6 @@ public class FloatService extends Service {
     private void resumeVideoIfPaused() {
         if (videoPausedByDock) {
             videoPausedByDock = false;
-            if (compoundPaused) {
-                // 【4B-2 裁定1】息屏复合暂停优先级更高：恢复延迟至亮屏（trySendScreenOn 0xF4[0]）
-                clog("dock 暂停解除，但息屏复合暂停在位 → 恢复延迟至亮屏");
-                return;
-            }
             enqueuePacket(Protocol.setVideoPaused(false));
             enqueuePacket(Protocol.requestIdr());
             beginResumeWatch(); // 【4B-2/B-2】dock-resume 首帧观察闸
@@ -558,12 +549,18 @@ public class FloatService extends Service {
         bar.addView(autoBlackoutBtn);
         bar.addView(barButton("息", v -> sendPowerInternal(false)));
         bar.addView(barButton("亮", v -> trySendScreenOn("panel-btn"))); // 【4B-2 规则 B】
+        bar.addView(barButton("大小", v -> cyclePanelSize())); // 【4B-2 交互】宽度档位循环（比例锁定，prefs 持久化）
         bar.addView(barButton("✕", v -> {
             removeFloatingPanel();
             stopSelf();
         }));
 
-        floatingPanel.addView(bar, new LinearLayout.LayoutParams(
+        // 栏横向可滚（按钮 11 项在最小档 0.4×屏宽下会溢出，滚动兜底）
+        android.widget.HorizontalScrollView barScroll = new android.widget.HorizontalScrollView(this);
+        barScroll.setHorizontalScrollBarEnabled(false);
+        barScroll.addView(bar, new LinearLayout.LayoutParams(
+                LinearLayout.LayoutParams.WRAP_CONTENT, LinearLayout.LayoutParams.MATCH_PARENT));
+        floatingPanel.addView(barScroll, new LinearLayout.LayoutParams(
                 LinearLayout.LayoutParams.MATCH_PARENT,
                 (int) (28 * getResources().getDisplayMetrics().density)));
 
@@ -597,7 +594,7 @@ public class FloatService extends Service {
                 LinearLayout.LayoutParams.MATCH_PARENT, LinearLayout.LayoutParams.WRAP_CONTENT));
 
         floatingParams = new WindowManager.LayoutParams(
-                (int) (screenW * 0.6f), WindowManager.LayoutParams.WRAP_CONTENT,
+                (int) (screenW * PANEL_SCALES[panelScaleIdx]), WindowManager.LayoutParams.WRAP_CONTENT,
                 WindowManager.LayoutParams.TYPE_APPLICATION_OVERLAY,
                 WindowManager.LayoutParams.FLAG_NOT_TOUCH_MODAL
                         | WindowManager.LayoutParams.FLAG_NOT_FOCUSABLE
@@ -610,14 +607,16 @@ public class FloatService extends Service {
         floatingParams.y = 120;
 
         buildTabWindow();
+        // 【4B-2 交互】固定拖手：屏幕边缘常驻（含全屏模式），点击切换 悬浮窗↔全屏
+        showTab(dockSide);
     }
 
-    /** 贴边把手窗（doc/03 Edge Tab）：24×96dp 圆角条，点击展开面板；颜色随连接状态，3s 无操作变暗 */
+    /** 贴边把手窗（doc/03 Edge Tab）：24×96dp 圆角条；【4B-2 交互】常驻固定拖手，点击切换 悬浮窗↔全屏；颜色随连接状态，3s 无操作变暗 */
     private void buildTabWindow() {
         int density = (int) getResources().getDisplayMetrics().density;
         tabView = new View(this);
         tabView.setBackground(tabBg(0xCC2E7D32));
-        tabView.setOnClickListener(v -> doExpand());
+        tabView.setOnClickListener(v -> toggleFloatFullscreen());
         tabView.setOnTouchListener((v, e) -> {
             if (e.getActionMasked() == MotionEvent.ACTION_DOWN) {
                 // 触摸即恢复亮度并重置变暗计时（返回 false 不消费，CLICK 仍触发）
@@ -776,26 +775,68 @@ public class FloatService extends Service {
     }
 
     /** 展开（doc/03 expand）：把手移除 → 面板滑入（surface 恒活，仅解除触控屏蔽）→ 渲染目标重指向 → 恢复推流。 */
+    /**
+     * 【4B-2 交互】固定拖手切换（悬浮窗↔全屏）：面板展开态 → 收起+拉起全屏 Activity；
+     * 贴边/隐藏态 → 展开面板+全屏退后台（渲染面经 setOutputSurface 无缝换面）。
+     */
+    private void toggleFloatFullscreen() {
+        if (panelState == STATE_ANIMATING) {
+            return; // 动画中防抖
+        }
+        if (panelState == STATE_EXPANDED) {
+            doDock(dockSide);
+            Surface a = activitySurface;
+            if (a != null && a.isValid()) {
+                switchRenderSurface(a); // 显式切回全屏渲染面（面板 detach 后 surfaceCreated 不重触发）
+            }
+            Intent i = new Intent(this, SimpleReceiverActivity.class);
+            i.addFlags(Intent.FLAG_ACTIVITY_NEW_TASK | Intent.FLAG_ACTIVITY_SINGLE_TOP);
+            startActivity(i);
+            Diag.bp("H-CAM.拖手切换", "悬浮窗 → 全屏");
+        } else {
+            doExpand();
+            SimpleReceiverActivity.moveBackIfUp(); // 全屏退后台（悬浮窗浮于桌面）
+            Diag.bp("H-CAM.拖手切换", "全屏/隐藏 → 悬浮窗");
+        }
+    }
+
+    /** 【4B-2 交互】悬浮窗宽度档位循环（比例由 AspectRatioSurfaceView 锁定；档位 prefs 持久化）。 */
+    private void cyclePanelSize() {
+        panelScaleIdx = (panelScaleIdx + 1) % PANEL_SCALES.length;
+        prefs.edit().putInt("panelScaleIdx", panelScaleIdx).apply();
+        applyPanelSize();
+        Diag.bp("H-CAM.面板缩放", "档位=" + panelScaleIdx + " 宽=" + floatingParams.width
+                + "px（screenW×" + PANEL_SCALES[panelScaleIdx] + "）");
+    }
+
+    /** 应用当前档位宽度 + 屏内钳制（高度由 AspectRatioSurfaceView 按视频比例自适应）。 */
+    private void applyPanelSize() {
+        if (floatingPanel == null || floatingParams == null) {
+            return;
+        }
+        floatingParams.width = (int) (screenW * PANEL_SCALES[panelScaleIdx]);
+        clampPanelOnScreen();
+        try {
+            wm.updateViewLayout(floatingPanel, floatingParams);
+        } catch (Exception ignored) {
+        }
+    }
+
     private void doExpand() {
         if (panelState == STATE_ANIMATING || panelState == STATE_EXPANDED) {
             return;
         }
         if (videoPausedByUs) {
             videoPausedByUs = false;
-            if (compoundPaused) {
-                // 【4B-2 裁定1】息屏复合暂停在位：恢复延迟至亮屏
-                clog("暂停解除，但息屏复合暂停在位 → 恢复延迟至亮屏");
-            } else {
-                enqueuePacket(Protocol.setVideoPaused(false));
-                enqueuePacket(Protocol.requestIdr());
-                beginResumeWatch(); // 【4B-2/B-2】expand 恢复首帧观察闸
-            }
+            enqueuePacket(Protocol.setVideoPaused(false));
+            enqueuePacket(Protocol.requestIdr());
+            beginResumeWatch(); // 【4B-2/B-2】expand 恢复首帧观察闸
         }
         if (floatingPanel == null) {
             return; // 悬浮窗权限缺失早退路径：面板未创建
         }
         mainHandler.removeCallbacks(tabDimRunnable);
-        removeTab();
+        // 【4B-2 交互】固定拖手常驻：展开不再移除把手（把手=悬浮窗↔全屏唯一切换点）
         resumeVideoIfPaused();
         boolean animate = panelState == STATE_DOCKED;
         panelState = STATE_ANIMATING;
@@ -1384,10 +1425,39 @@ public class FloatService extends Service {
                             bb.clear();
                             bb.put(f.payload);
                             c.queueInputBuffer(inIdx, 0, f.payload.length, System.nanoTime() / 1000, 0);
+                            // 配对失步护栏：setOutputSurface（全屏↔悬浮切换）可能内部丢弃在途
+                            // 输出缓冲 → FIFO 只进不出膨胀 → 新帧配旧戳 → 门全量误丢（2026-12-11
+                            // 实证 maxAge=30.6s/262 帧误丢）。超过管线合理深度即清队自愈。
+                            if (pendingArrivals.size() > 64) {
+                                pendingArrivals.clear();
+                                Diag.bp("H-CAM.延迟门失步", "FIFO 深度超限 → 清队自愈（疑似 setOutputSurface 丢在途输出）");
+                            }
                             pendingArrivals.addLast(arrivedAt); // 与解码输出 1:1 配对
                         }
                     }
                     int outIdx = c.dequeueOutputBuffer(info, 10_000);
+                    // 【4B-2 渲染最新帧】MTK 解码器无 KEY_LOW_LATENCY 时内部管线可达 10-20 帧——
+                    // 排干已就绪输出只渲染最新一帧（旧帧 release(false) 保 P 链完整），稳态延迟降一个量级
+                    Long frameArrival = outIdx >= 0 ? pendingArrivals.poll() : null;
+                    if (outIdx >= 0) {
+                        try {
+                            while (true) {
+                                int next = c.dequeueOutputBuffer(info, 0);
+                                if (next == MediaCodec.INFO_OUTPUT_FORMAT_CHANGED) {
+                                    c.releaseOutputBuffer(outIdx, false); // 被格式切换取代
+                                    outIdx = next;
+                                    break;
+                                }
+                                if (next < 0) {
+                                    break; // 暂无更多就绪输出
+                                }
+                                c.releaseOutputBuffer(outIdx, false); // 被更新帧取代：旧帧不渲染
+                                outIdx = next;
+                                frameArrival = pendingArrivals.poll();
+                            }
+                        } catch (Exception ignored) {
+                        }
+                    }
                     if (outIdx == MediaCodec.INFO_OUTPUT_FORMAT_CHANGED) {
                         // 被控端内容旋转（doc/13 2.5 场景1）：分辨率翻转 → 刷新触控映射/面板比例/防溢出
                         try {
@@ -1407,18 +1477,22 @@ public class FloatService extends Service {
                         } catch (Exception ignored) {
                         }
                     } else if (outIdx >= 0) {
-                        Long frameArrival = pendingArrivals.poll(); // 与输出 1:1 配对
                         if (!syncRenderTarget(c)) {
                             // 无有效渲染面（面板隐藏且无全屏 Activity）：解码继续不渲染，连接保温
                             c.releaseOutputBuffer(outIdx, false);
                             continue;
                         }
                         // 【4B-2 视频延迟预算门】到达→渲染年龄超预算：解码不渲染（P 链完整），延迟自封顶
-                        if (videoGate != null && frameArrival != null
-                                && !videoGate.shouldRenderByAge(
-                                android.os.SystemClock.elapsedRealtime() - frameArrival)) {
-                            c.releaseOutputBuffer(outIdx, false);
-                            continue;
+                        if (videoGate != null && frameArrival != null) {
+                            long age = android.os.SystemClock.elapsedRealtime() - frameArrival;
+                            if (age > 10_000) {
+                                // 失步证据：年龄荒谬（>10s）= 旧戳残留 → 清队并按新帧渲染
+                                pendingArrivals.clear();
+                                Diag.bp("H-CAM.延迟门失步", "age=" + age + "ms 荒谬 → 清队自愈");
+                            } else if (!videoGate.shouldRenderByAge(age)) {
+                                c.releaseOutputBuffer(outIdx, false);
+                                continue;
+                            }
                         }
                         try {
                             c.releaseOutputBuffer(outIdx, true);
@@ -1849,12 +1923,6 @@ public class FloatService extends Service {
                 case "screen_on":
                     trySendScreenOn("cmd-screen-on"); // 【4B-2 规则 B】亮屏序列+防连击
                     clog("PC: 亮屏");
-                    break;
-                case "f4=on":
-                case "f4=off":
-                    f4CompoundEnabled = cmd.endsWith("on");
-                    prefs.edit().putBoolean("f4Compound", f4CompoundEnabled).apply();
-                    clog("0xF4 复合策略 = " + (f4CompoundEnabled ? "开" : "关"));
                     break;
                 case "audiodrop":
                     // 【4A-1 调试钩子】强制断音频链——Q-I 降级隔离验证（视频画面必须不断）
