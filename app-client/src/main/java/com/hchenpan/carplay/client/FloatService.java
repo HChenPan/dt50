@@ -719,6 +719,8 @@ public class FloatService extends Service {
                         if (panelState != STATE_EXPANDED) {
                             return true; // 动画中/贴边态不拖动
                         }
+                        // 拖动柄在 HorizontalScrollView 内：禁止父容器拦截横向拖动
+                        v.getParent().requestDisallowInterceptTouchEvent(true);
                         downRawX = e.getRawX();
                         downRawY = e.getRawY();
                         startX = floatingParams.x;
@@ -853,7 +855,21 @@ public class FloatService extends Service {
                 wm.addView(floatingPanel, floatingParams);
                 panelDetached = false;
                 panelState = STATE_DOCKED;
+                // 【4B-2 交互】面板重挂载晚于把手 add → 同层 overlay 按添加序定 z，面板会压住
+                // 把手 → 重挂把手恢复置顶（全局唯一把手任何模式可见，用户实测裁定）
+                ensureTabOnTop();
                 Diag.bp("H-CAM.面板回归", "悬浮窗模式 → 面板窗口重新挂载");
+            } catch (Exception ignored) {
+            }
+        }
+    }
+
+    /** 把手 z 序置顶（WM 同层窗口无 raise API → 移除重挂）。 */
+    private void ensureTabOnTop() {
+        if (tabView != null && tabView.getParent() != null) {
+            try {
+                wm.removeView(tabView);
+                wm.addView(tabView, tabParams);
             } catch (Exception ignored) {
             }
         }
@@ -867,6 +883,8 @@ public class FloatService extends Service {
         return (v, e) -> {
             switch (e.getActionMasked()) {
                 case MotionEvent.ACTION_DOWN:
+                    // 抓手在 HorizontalScrollView 内：禁止父容器拦截横向拖动（否则 MOVE 被吃、响应迟钝）
+                    v.getParent().requestDisallowInterceptTouchEvent(true);
                     resizeStartX = e.getRawX();
                     resizeStartW = floatingParams.width;
                     return true;
