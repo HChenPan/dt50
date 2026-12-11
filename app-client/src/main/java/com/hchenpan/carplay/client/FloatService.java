@@ -104,7 +104,11 @@ public class FloatService extends Service {
             new java.util.concurrent.atomic.AtomicBoolean(false); // 恢复后首帧 CAS 闸（恰一次锚点）
     private volatile long resumeT0;                // 恢复动作单调时钟基准（elapsedRealtime）
     private volatile long lastScreenOnCmdTs;       // 亮屏指令防连击节流（规则 B，250ms）
-    private boolean f4CompoundEnabled;             // 0xF4 复合策略开关（4B-1 分支 a 定版默认关，预留）
+    private boolean f4CompoundEnabled = true;      // 【4B-2 裁定1】0xF4 复合策略默认开启（息屏联动暂停编码，P17 延迟 fatal 根除；prefs/CMD 可关）
+    private boolean compoundPaused;                // 复合暂停在位标记（息屏优先级高于 dock/us 暂停——恢复延迟至亮屏）
+    // ──【4B-2 视频延迟预算门】帧到达→渲染年龄超预算则解码不渲染（防积压丢帧，doc/51）──
+    private volatile com.hchenpan.carplay.common.video.VideoLatencyGate videoGate;
+    private volatile int videoLatencyBudgetMs = 200; // 默认 200ms（CMD:vl=<ms> 在线调）
     /** 贴边态心跳（doc/03 开放点）：暂停态周期写探测包，促使死连接尽快暴露（读线程收尾→把手置灰） */
     private final Runnable dockWatchdog = new Runnable() {
         @Override
@@ -168,6 +172,8 @@ public class FloatService extends Service {
         // 【4B-2 红线 3】息屏影子自 prefs 恢复：物理息屏态存于 SurfaceFlinger 层（跨进程持久、
         // 无查询 API），prefs 是车机侧唯一跨重启真源——否则车机重启后影子默认"亮屏"与物理息屏分歧
         hostScreenOn = prefs.getBoolean("hostScreenOn", true);
+        // 【4B-2 裁定1】复合策略开关持久化（默认开；CMD:f4=on|off 运行时切换）
+        f4CompoundEnabled = prefs.getBoolean("f4Compound", true);
         // 【4A-4】车机语音助手反向避让（专家红线四）：自身唤醒录音 → 投屏音 10% Ducking
         micDuckMonitor = new com.hchenpan.carplay.client.audio.MicDuckMonitor(
                 getApplicationContext(), ducked -> {
@@ -301,7 +307,13 @@ public class FloatService extends Service {
     public static void sendDisplayPowerSignal(boolean on) {
         FloatService inst = sInstance;
         if (inst != null) {
-            inst.sendPowerInternal(on);
+            if (on) {
+                // 【4B-2 修复】复合感知亮屏：NORMAL→0xF4[0]→0xF3+防连击——直调 sendPowerInternal(true)
+                // 会绕过编码恢复，复合暂停态下"亮屏但视频不渲染"（2026-12-11 用户实测实证）
+                inst.trySendScreenOn("receiver-btn");
+            } else {
+                inst.sendPowerInternal(false); // 息屏：复合暂停联动
+            }
             inst.clog("信令: " + (on ? "亮屏" : "息屏"));
         }
     }
@@ -310,6 +322,13 @@ public class FloatService extends Service {
     private void sendPowerInternal(boolean on) {
         enqueuePacket(Protocol.setDisplayPower(on));
         hostScreenOn = on;
+        // 【4B-2 裁定1】0xF4 复合策略（默认开）：息屏同时暂停编码——编码器停喂不崩
+        // （P17 延迟 fatal 根除）+ 省电省带宽；音频通道独立实时（B-4 45min 实证零影响）。
+        if (!on && f4CompoundEnabled) {
+            compoundPaused = true;
+            enqueuePacket(Protocol.setVideoPaused(true));
+            Diag.bp("H-CAM.复合暂停", "息屏 → 0xF4[1] 编码暂停（复合策略，P17 根除）");
+        }
         // 【4B-2 红线 3 完整闭环】息屏影子持久化到 prefs：物理息屏态存于 SurfaceFlinger 层
         // （跨进程持久、无查询 API——PowerManager/Display state 恒报 ON，4B-1 实测），车机影子
         // 是唯一可靠真源，必须活过服务重启（D1：状态源生命周期 ≥ 观察者）。
@@ -339,6 +358,7 @@ public class FloatService extends Service {
         lastScreenOnCmdTs = now;
         sendPowerInternal(true); // ①
         if (f4CompoundEnabled) {
+            compoundPaused = false;
             enqueuePacket(Protocol.setVideoPaused(false)); // ②（复合策略启用时）
         }
         enqueuePacket(Protocol.requestIdr()); // ③
@@ -437,6 +457,11 @@ public class FloatService extends Service {
     private void resumeVideoIfPaused() {
         if (videoPausedByDock) {
             videoPausedByDock = false;
+            if (compoundPaused) {
+                // 【4B-2 裁定1】息屏复合暂停优先级更高：恢复延迟至亮屏（trySendScreenOn 0xF4[0]）
+                clog("dock 暂停解除，但息屏复合暂停在位 → 恢复延迟至亮屏");
+                return;
+            }
             enqueuePacket(Protocol.setVideoPaused(false));
             enqueuePacket(Protocol.requestIdr());
             beginResumeWatch(); // 【4B-2/B-2】dock-resume 首帧观察闸
@@ -757,9 +782,14 @@ public class FloatService extends Service {
         }
         if (videoPausedByUs) {
             videoPausedByUs = false;
-            enqueuePacket(Protocol.setVideoPaused(false));
-            enqueuePacket(Protocol.requestIdr());
-            beginResumeWatch(); // 【4B-2/B-2】expand 恢复首帧观察闸
+            if (compoundPaused) {
+                // 【4B-2 裁定1】息屏复合暂停在位：恢复延迟至亮屏
+                clog("暂停解除，但息屏复合暂停在位 → 恢复延迟至亮屏");
+            } else {
+                enqueuePacket(Protocol.setVideoPaused(false));
+                enqueuePacket(Protocol.requestIdr());
+                beginResumeWatch(); // 【4B-2/B-2】expand 恢复首帧观察闸
+            }
         }
         if (floatingPanel == null) {
             return; // 悬浮窗权限缺失早退路径：面板未创建
@@ -1302,6 +1332,10 @@ public class FloatService extends Service {
                 MediaCodec.BufferInfo info = new MediaCodec.BufferInfo();
                 boolean reconfigure = false;
                 long lastFrameTs = 0; // 【doc/28 审计】最后收帧时刻——R4 判死时算静默时长
+                // 【4B-2 视频延迟预算门】到达时戳 FIFO（与解码输出 1:1 配对）+ 每会话独立门
+                java.util.ArrayDeque<Long> pendingArrivals = new java.util.ArrayDeque<>();
+                videoGate = new com.hchenpan.carplay.common.video.VideoLatencyGate(videoLatencyBudgetMs);
+                long lastGateStatsTs = 0;
                 while (codec == c && serviceRunning && !reconfigure) {
                     syncRenderTarget(c);
                     VideoParser.Frame f;
@@ -1334,6 +1368,15 @@ public class FloatService extends Service {
                         }
                         continue;
                     }
+                    long arrivedAt = android.os.SystemClock.elapsedRealtime(); // 【4B-2】到达时戳
+                    // 延迟门统计采样（5s 一行，回填 doc/51）
+                    if (arrivedAt - lastGateStatsTs >= 5000) {
+                        lastGateStatsTs = arrivedAt;
+                        Diag.bp("H-CAM.延迟门", "budget=" + videoGate.getBudgetMs() + "ms"
+                                + " dropped=" + videoGate.getDroppedCount()
+                                + " lastAge=" + videoGate.getLastAgeMs() + "ms"
+                                + " maxAge=" + videoGate.getMaxAgeMs() + "ms");
+                    }
                     int inIdx = c.dequeueInputBuffer(10_000);
                     if (inIdx >= 0) {
                         ByteBuffer bb = c.getInputBuffer(inIdx);
@@ -1341,6 +1384,7 @@ public class FloatService extends Service {
                             bb.clear();
                             bb.put(f.payload);
                             c.queueInputBuffer(inIdx, 0, f.payload.length, System.nanoTime() / 1000, 0);
+                            pendingArrivals.addLast(arrivedAt); // 与解码输出 1:1 配对
                         }
                     }
                     int outIdx = c.dequeueOutputBuffer(info, 10_000);
@@ -1363,8 +1407,16 @@ public class FloatService extends Service {
                         } catch (Exception ignored) {
                         }
                     } else if (outIdx >= 0) {
+                        Long frameArrival = pendingArrivals.poll(); // 与输出 1:1 配对
                         if (!syncRenderTarget(c)) {
                             // 无有效渲染面（面板隐藏且无全屏 Activity）：解码继续不渲染，连接保温
+                            c.releaseOutputBuffer(outIdx, false);
+                            continue;
+                        }
+                        // 【4B-2 视频延迟预算门】到达→渲染年龄超预算：解码不渲染（P 链完整），延迟自封顶
+                        if (videoGate != null && frameArrival != null
+                                && !videoGate.shouldRenderByAge(
+                                android.os.SystemClock.elapsedRealtime() - frameArrival)) {
                             c.releaseOutputBuffer(outIdx, false);
                             continue;
                         }
@@ -1757,6 +1809,27 @@ public class FloatService extends Service {
                 }
                 return;
             }
+            // ──【4B-2 视频延迟预算门】vl=<ms> 在线调参 / vl? 快照（doc/51 防积压丢帧）──
+            if (cmd.startsWith("vl=")) {
+                try {
+                    int budgetMs = Integer.parseInt(cmd.substring(3).trim());
+                    videoLatencyBudgetMs = budgetMs;
+                    if (videoGate != null) {
+                        videoGate.setBudgetMs(budgetMs);
+                    }
+                    Diag.bp("H-CAM.延迟门调参", "budget=" + budgetMs + "ms");
+                } catch (Exception e) {
+                    Diag.bp("H-CAM.延迟门调参", "解析失败: " + cmd + " (" + e + ")");
+                }
+                return;
+            }
+            if ("vl?".equals(cmd)) {
+                com.hchenpan.carplay.common.video.VideoLatencyGate g = videoGate;
+                Diag.bp("H-CAM.延迟门快照", g == null ? "gate=null（无活动解码会话）"
+                        : "budget=" + g.getBudgetMs() + "ms dropped=" + g.getDroppedCount()
+                        + " lastAge=" + g.getLastAgeMs() + "ms maxAge=" + g.getMaxAgeMs() + "ms");
+                return;
+            }
             // ──【方案B 对照实验 2026-12-10】goWatchdog 整轮暂停开关（丢包源定性，专家拍板）──
             if (cmd.startsWith("recycle=")) {
                 CarLinkService.setGoWatchdogSuspended(cmd.endsWith("off"));
@@ -1776,6 +1849,12 @@ public class FloatService extends Service {
                 case "screen_on":
                     trySendScreenOn("cmd-screen-on"); // 【4B-2 规则 B】亮屏序列+防连击
                     clog("PC: 亮屏");
+                    break;
+                case "f4=on":
+                case "f4=off":
+                    f4CompoundEnabled = cmd.endsWith("on");
+                    prefs.edit().putBoolean("f4Compound", f4CompoundEnabled).apply();
+                    clog("0xF4 复合策略 = " + (f4CompoundEnabled ? "开" : "关"));
                     break;
                 case "audiodrop":
                     // 【4A-1 调试钩子】强制断音频链——Q-I 降级隔离验证（视频画面必须不断）
