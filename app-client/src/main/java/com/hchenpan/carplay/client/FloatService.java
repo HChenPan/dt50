@@ -167,10 +167,20 @@ public class FloatService extends Service {
         panelWidthRatio = prefs.getFloat("panelWidthRatio", 0.6f);
 
         if (!Settings.canDrawOverlays(this)) {
-            Intent i = new Intent(Settings.ACTION_MANAGE_OVERLAY_PERMISSION,
-                    Uri.parse("package:" + getPackageName()));
-            i.addFlags(Intent.FLAG_ACTIVITY_NEW_TASK);
-            startActivity(i);
+            // 【4B-0 实车修复】8155 Flyme Auto 无标准悬浮窗授权页 Activity——
+            // startActivity 抛 ActivityNotFoundException → onCreate 闪退（16:39:44 crash.log 实证）。
+            // 修复：捕获 + 引导走 adb appops / 车机设置手动授权；不再闪退。
+            try {
+                Intent i = new Intent(Settings.ACTION_MANAGE_OVERLAY_PERMISSION,
+                        Uri.parse("package:" + getPackageName()));
+                i.addFlags(Intent.FLAG_ACTIVITY_NEW_TASK);
+                startActivity(i);
+                Diag.bp("SVC.权限跳转", "已跳转悬浮窗授权页（请开启'显示在应用上层'）");
+            } catch (Exception e) {
+                Diag.bp("SVC.权限页缺失", "车机无悬浮窗授权页（" + e.getClass().getSimpleName()
+                        + "）→ 请 adb appops set " + getPackageName()
+                        + " SYSTEM_ALERT_WINDOW allow 或在车机设置手动开启");
+            }
             stopSelf();
             return;
         }
@@ -1241,8 +1251,10 @@ public class FloatService extends Service {
                 off += r;
             }
             boolean isOpus = four[0] == 'o' && four[1] == 'p' && four[2] == 'u' && four[3] == 's';
+            // 【4B-3】RAW PCM（audio_codec=raw）：codec id 0x00726177（首字节 0x00，区别于全零 disable）
+            boolean isRaw = four[0] == 0 && four[1] == 'r' && four[2] == 'a' && four[3] == 'w';
             boolean isDisabled = (four[0] | four[1] | four[2] | four[3]) == 0;
-            if (isOpus || isDisabled) {
+            if (isOpus || isRaw || isDisabled) {
                 pendingAudioCodecId = ((four[0] & 0xFF) << 24) | ((four[1] & 0xFF) << 16)
                         | ((four[2] & 0xFF) << 8) | (four[3] & 0xFF);
                 return true;

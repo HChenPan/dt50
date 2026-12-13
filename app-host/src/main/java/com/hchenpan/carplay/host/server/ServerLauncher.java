@@ -53,7 +53,7 @@ public final class ServerLauncher implements AutoCloseable {
                 + " " + com.hchenpan.carplay.common.Protocol.SRV_VER
                 + " log_level=info max_size=1280 max_fps=60 video_bit_rate=6000000"
                 + " audio=" + (audio ? "true" : "false")
-                + (audio ? " audio_codec=opus audio_bit_rate=128000" : "")
+                + (audio ? " audio_codec=raw audio_bit_rate=1536000" : "")
                 + " tunnel_host=" + tunnelHost + " tunnel_port=" + tunnelPort
                 + " tunnel_forward=true"
                 + " send_device_meta=false send_dummy_byte=false";

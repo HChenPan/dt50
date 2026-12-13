@@ -46,6 +46,7 @@ public final class OpusAudioPlayer {
     private static final int BYTES_PER_FRAME = 4; // 16bit 立体声
     private static final int DEFAULT_FRAME_SAMPLES = 960; // 20ms @ 48kHz
     private static final int CODEC_ID_OPUS = 0x6f707573; // 'opus'
+    private static final int CODEC_ID_RAW = 0x00726177;  // 'raw'（首字节 0x00，scrcpy AudioCodec.RAW）
     private static final int SO_TIMEOUT_MS = 5000;       // Q-H：音频独立判死
 
     // ──【DT50 平台适配参数（专家定版 2026-12-10，doc/49 §三方案B 后续）】──
@@ -100,6 +101,7 @@ public final class OpusAudioPlayer {
     private MediaCodec codec;
     private AudioTrack audioTrack;
     private boolean firstOutputCalibrated = false; // M4
+    private boolean rawPcm; // 【4B-3】RAW PCM 直传模式（音频线程单写单读；null 时记账按 opus 960 估计）
 
     // 诊断计数
     private long lastLogMs = 0L;
@@ -213,12 +215,23 @@ public final class OpusAudioPlayer {
                 Diag.bp(TAG + ".降级", "server 音频禁用（writeDisableStream code 0）→ 纯视频");
                 return;
             }
-            if (codecId != CODEC_ID_OPUS) {
+            if (codecId != CODEC_ID_OPUS && codecId != CODEC_ID_RAW) {
                 Diag.bp(TAG + ".降级", "未知 codec id 0x" + Integer.toHexString(codecId) + " → 降级");
                 return;
             }
-            Diag.bp(TAG + ".连接", "音频流确认 opus（判死=" + SO_TIMEOUT_MS + "ms mode="
+            boolean rawPcm = codecId == CODEC_ID_RAW;
+            this.rawPcm = rawPcm;
+            Diag.bp(TAG + ".连接", "音频流确认 " + (rawPcm ? "raw PCM 直传" : "opus")
+                    + "（判死=" + SO_TIMEOUT_MS + "ms mode="
                     + (enforceMode ? "ENFORCE" : "OBSERVE") + "）");
+
+            if (rawPcm) {
+                // 【4B-3】ECARX G636 裁剪 Opus 解码器 → RAW PCM 直传（无解码器，AudioTrack 直喂；
+                // 水位线账本语义不变：到达帧数 = payload/4 精确记账）
+                initRawTrack();
+                runRawLoop(dis);
+                return;
+            }
 
             // F5/M1：校验通过立即用自有三件套 CSD 初始化（不等 config 包），消除会话头空转欠载
             initDecoderAndTrack();
@@ -245,7 +258,7 @@ public final class OpusAudioPlayer {
                 // 步骤 2：取包——队列非空 poll；空则阻塞读 1 包（SoTimeout 判死语义不变）
                 AudioPacket pkt = packetQueue.pollFirst();
                 if (pkt == null) {
-                    pkt = readOnePacket(dis);
+                    pkt = readOnePacket(dis, rawPcm);
                     if (pkt == null) {
                         continue; // 心跳空包（size=0），跳过
                     }
@@ -324,7 +337,7 @@ public final class OpusAudioPlayer {
     /** 批量抽干 BufferedInputStream（含 FIONREAD 内核余量）中已到达的完整包入内存队列。 */
     private void slurpAvailablePackets(DataInputStream dis) throws IOException {
         while (dis.available() >= 12) {
-            AudioPacket pkt = readOnePacket(dis);
+            AudioPacket pkt = readOnePacket(dis, rawPcm);
             if (pkt != null) {
                 packetQueue.addLast(pkt);
             }
@@ -336,7 +349,7 @@ public final class OpusAudioPlayer {
      *
      * @return 心跳空包返回 null；媒体包在入队前完成 onPacketRead 记账（W-1 计数点）
      */
-    private AudioPacket readOnePacket(DataInputStream dis) throws IOException {
+    private AudioPacket readOnePacket(DataInputStream dis, boolean rawFrames) throws IOException {
         long ptsAndFlags = dis.readLong();
         int size = dis.readInt();
 
@@ -354,6 +367,9 @@ public final class OpusAudioPlayer {
             return new AudioPacket(ptsAndFlags, payload, 0);
         }
 
+        // 【4B-3】记账帧数：opus 按 W-1 统一 960 估计（解码前不可知）；raw PCM 精确 = 字节/4
+        //（48k 立体声 s16），账本零漂移
+        int frames = rawFrames ? payload.length / 4 : DEFAULT_FRAME_SAMPLES;
         mediaPkts++;
         if (mediaPkts == 50) {
             Diag.bp(TAG + ".流确认", "前 50 媒体包正常（含心跳 " + hbSeen + "）");
@@ -373,8 +389,8 @@ public final class OpusAudioPlayer {
             firstPtsUs = ptsAndFlags;
             ptsRateWallStartMs = System.currentTimeMillis();
         }
-        tracker.onPacketRead(DEFAULT_FRAME_SAMPLES); // W-1/M4：统一按 960 记账，首输出自校准
-        return new AudioPacket(ptsAndFlags, payload, DEFAULT_FRAME_SAMPLES);
+        tracker.onPacketRead(frames); // W-1/M4：opus 按 960 估计记账，raw 按精确帧数（首输出自校准）
+        return new AudioPacket(ptsAndFlags, payload, frames);
     }
 
     /**
@@ -434,6 +450,32 @@ public final class OpusAudioPlayer {
     }
 
     /** F5/M1：完整 csd-0+csd-1+csd-2 前置初始化（解码器与 AudioTrack 同步就绪）。 */
+    /** 【4B-3】RAW PCM 直传：无解码器，AudioTrack 直喂（采集格式 48kHz 立体声 s16，与 Opus 解码输出一致）。 */
+    private void initRawTrack() throws Exception {
+        int minBufSize = AudioTrack.getMinBufferSize(SAMPLE_RATE,
+                AudioFormat.CHANNEL_OUT_STEREO, AudioFormat.ENCODING_PCM_16BIT);
+        int bufferSize = Math.max(minBufSize * BUFFER_MULTIPLIER, 4096);
+        AudioAttributes attrs = new AudioAttributes.Builder()
+                // 4B 实车混音预置：伪装导航总线不抢焦点（doc/39 §1.2）
+                .setUsage(AudioAttributes.USAGE_ASSISTANCE_NAVIGATION_GUIDANCE)
+                .setContentType(AudioAttributes.CONTENT_TYPE_SPEECH)
+                .build();
+        AudioFormat audioFormat = new AudioFormat.Builder()
+                .setSampleRate(SAMPLE_RATE)
+                .setChannelMask(AudioFormat.CHANNEL_OUT_STEREO)
+                .setEncoding(AudioFormat.ENCODING_PCM_16BIT)
+                .build();
+        audioTrack = new AudioTrack.Builder()
+                .setAudioAttributes(attrs)
+                .setAudioFormat(audioFormat)
+                .setBufferSizeInBytes(bufferSize)
+                .setTransferMode(AudioTrack.MODE_STREAM)
+                .build();
+        applyVolume();
+        audioTrack.play();
+        Diag.bp(TAG + ".就绪", "RAW PCM AudioTrack 就绪（48kHz 立体声 16bit bufBytes=" + bufferSize + "）");
+    }
+
     private void initDecoderAndTrack() throws Exception {
         MediaFormat format = MediaFormat.createAudioFormat(MediaFormat.MIMETYPE_AUDIO_OPUS,
                 SAMPLE_RATE, CHANNEL_COUNT);
@@ -472,6 +514,42 @@ public final class OpusAudioPlayer {
         audioTrack.play();
         Diag.bp(TAG + ".就绪", "Opus 解码器 + AudioTrack 就绪（48kHz 立体声 16bit bufBytes="
                 + bufferSize + "）");
+    }
+
+    /**
+     * 【4B-3】RAW PCM 主循环：无解码器——包（PCM chunk）经水位线判定后直喂 AudioTrack。
+     * 账本语义与 Opus 路径一致：到达帧数精确记账（payload/4），drop→onDropped，
+     * write→onFramesWritten(written/4, head)。心跳/config 防御分支与 Opus 路径相同。
+     */
+    private void runRawLoop(DataInputStream dis) throws IOException, InterruptedException {
+        while (running) {
+            long stall = pendingStallMs;
+            if (stall > 0) {
+                pendingStallMs = 0;
+                Diag.bp(TAG + ".注入停顿", "stall=" + stall + "ms");
+                Thread.sleep(stall);
+            }
+            AudioPacket pkt = readOnePacket(dis, true);
+            if (pkt == null) {
+                continue; // 心跳空包
+            }
+            if (pkt.pts < 0) {
+                continue; // raw 无 config 包，防御
+            }
+            int frames = pkt.expectedFrames; // = payload.length/4 精确
+            boolean drop = tracker.shouldDrop(audioTrack.getPlaybackHeadPosition(), frames);
+            if (drop && enforceMode) {
+                tracker.onDropped(frames);
+                maybeLogStats();
+                continue;
+            }
+            int written = audioTrack.write(pkt.payload, 0, pkt.payload.length,
+                    AudioTrack.WRITE_BLOCKING);
+            if (written > 0) {
+                tracker.onFramesWritten(written / 4, audioTrack.getPlaybackHeadPosition());
+            }
+            maybeLogStats();
+        }
     }
 
     /** 每 5s 一行积压曲线（2-2/2-3/2-4 验收证据）。 */
