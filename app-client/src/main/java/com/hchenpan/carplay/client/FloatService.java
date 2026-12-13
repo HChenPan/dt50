@@ -157,8 +157,10 @@ public class FloatService extends Service {
     public void onCreate() {
         super.onCreate();
         Diag.init(this); // 埋点落盘本地文件（USB 直连环境主日志通道）
+        Diag.bp("SVC.onCreate", "开始（8155 闪退诊断：分步锚点）"); // 【4B-0】
         bpAcceptSeq = 0;
         startAsForeground(); // FGS 契约：startForegroundService 启动后 5s 内必须 startForeground
+        Diag.bp("SVC.onCreate", "startForeground 完成"); // 【4B-0】
         wm = (WindowManager) getSystemService(WINDOW_SERVICE);
         screenW = getResources().getDisplayMetrics().widthPixels;
         prefs = getSharedPreferences("floatui", MODE_PRIVATE);
@@ -172,8 +174,10 @@ public class FloatService extends Service {
             stopSelf();
             return;
         }
+        Diag.bp("SVC.onCreate", "悬浮窗权限 ✓ → createFloatingPanel"); // 【4B-0】
 
         createFloatingPanel();
+        Diag.bp("SVC.onCreate", "面板/把手窗口挂载完成"); // 【4B-0】
         prefs = getSharedPreferences("floatui", MODE_PRIVATE);
         dockSide = prefs.getInt("dockSide", SIDE_RIGHT);
         // 【4B-2 红线 3】息屏影子自 prefs 恢复：物理息屏态存于 SurfaceFlinger 层（跨进程持久、
@@ -194,6 +198,7 @@ public class FloatService extends Service {
         serviceRunning = true;
         startAcceptLoop();
         startLogServer();
+        Diag.bp("SVC.onCreate", "accept/log server 启动完成"); // 【4B-0】
         // 面板不自动弹出：由 cmd=float / 悬浮窗按钮 / Activity surface 回落触发显示
         sInstance = this; // 完整初始化成功后才暴露实例（权限早退路径不留半初始化实例）
         // 开机/重启自愈统一链（2026-12-04）：此前 CarLinkService 仅由 cmd=go extras 触发，

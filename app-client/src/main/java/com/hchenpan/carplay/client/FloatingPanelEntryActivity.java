@@ -14,6 +14,10 @@ public class FloatingPanelEntryActivity extends Activity {
     @Override
     protected void onCreate(Bundle savedInstanceState) {
         super.onCreate(savedInstanceState);
+        try {
+            Diag.bp("APP.入口", "launcher→float cmd（闪退诊断锚点）"); // 【4B-0】
+        } catch (Exception ignored) {
+        }
         startForegroundService(new Intent(this, FloatService.class).putExtra("cmd", "float"));
         finish();
     }

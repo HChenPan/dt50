@@ -98,6 +98,7 @@
         android:required="false" />
 
     <application
+        android:name=".CarLinkClientApp"
         android:allowBackup="false"
         android:hardwareAccelerated="true"
         android:icon="@mipmap/ic_launcher"
