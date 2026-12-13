@@ -44,6 +44,7 @@ public class CarLinkService extends Service {
     private int goRetryTicks;    // 独立计数器 1：建群失败慢速重试（3 轮 × 10s = 30s）
     private int bleRefreshTicks; // 独立计数器 2：BLE 广播防静默死亡刷新（30 轮 × 10s = 5min）
     private android.content.BroadcastReceiver wifiStateReceiver;
+    private android.content.BroadcastReceiver btStateReceiver;
     private String credsJson; // GO 四元组 JSON（null=未就绪）
     /** 【E1】本机真实 P2P MAC（THIS_DEVICE_CHANGED 捕获；requestGroupInfo.getOwner() 在 Android 11 被掩码为 02:00:00:00:00:00） */
     private volatile String thisDeviceMac;
@@ -250,6 +251,7 @@ public class CarLinkService extends Service {
         FloatService.plog("CarLinkService 启动（纯直连模式 jumpDisabled=" + jumpDisabled + "）");
         initBleServerEarly();        // 【doc/55 C2】BLE 常驻解耦：onCreate 即启动，不依赖 GO 就绪
         registerWifiStateRecovery(); // 【doc/54 P-D】Wi-Fi 假开启门禁 + WIFI_STATE_ENABLED 监听自愈
+        registerBtStateRecovery();   // 【专家拍板 12-14】蓝牙冷启动时序自愈（对称闭环）
         runGates();
         startGo();
         if (!jumpDisabled) {
@@ -338,6 +340,47 @@ public class CarLinkService extends Service {
 
     private android.bluetooth.le.BluetoothLeScanner jumpScanner;
     private android.bluetooth.le.ScanCallback jumpScanCallback;
+
+    /**
+     * 【专家拍板 12-14】蓝牙状态自愈（与 wifiStateReceiver 对称，闭环 doc/56 探测项 #4）：
+     * 车机冷启动蓝牙栈常晚于 CarLinkService 就绪——initBleServerEarly→start() 因
+     * !isEnabled() 早退后无任何重试，BLE 广播永久静默死亡。STATE_ON 时按 Wi-Fi/凭证
+     * 状态重算载荷并重建广播通道；STATE_OFF/TURNING_OFF 清理失效 GATT 句柄
+     *（蓝牙关闭后旧 BluetoothGattServer 句柄必失效，必须置 null）。
+     */
+    private void registerBtStateRecovery() {
+        if (btStateReceiver != null) {
+            return;
+        }
+        btStateReceiver = new android.content.BroadcastReceiver() {
+            @Override
+            public void onReceive(Context context, Intent intent) {
+                int state = intent.getIntExtra(android.bluetooth.BluetoothAdapter.EXTRA_STATE, -1);
+                if (state == android.bluetooth.BluetoothAdapter.STATE_ON) {
+                    Diag.bp("C-BLE.自愈", "Bluetooth STATE_ON → 重算载荷并重建 BLE 广播通道");
+                    FloatService.plog("车机蓝牙已就绪，自动恢复互联发现通道");
+                    if (bleServer != null) {
+                        byte targetState = !isCarWifiReady()
+                                ? Protocol.BLE_ADV_STATE_WIFI_DISABLED
+                                : (credsJson != null ? Protocol.BLE_ADV_STATE_GO_READY
+                                                     : Protocol.BLE_ADV_STATE_CREATING);
+                        // setAdvState 内部 refreshAdvertising 已含 gattServer==null → start()
+                        // 语义（STATE_OFF 时句柄已清理），不再显式 start()——避免 GATT 双重建
+                        bleServer.setAdvState(targetState);
+                    }
+                } else if (state == android.bluetooth.BluetoothAdapter.STATE_OFF
+                        || state == android.bluetooth.BluetoothAdapter.STATE_TURNING_OFF) {
+                    Diag.bp("C-BLE.离线", "Bluetooth STATE_OFF → 清理失效 GATT/advCallback 句柄");
+                    if (bleServer != null) {
+                        bleServer.stop(); // 幂等（stop 自查 null）
+                    }
+                }
+            }
+        };
+        // ACTION_STATE_CHANGED 是受保护系统广播——targetSdk 37 下无需 RECEIVER_EXPORTED
+        registerReceiver(btStateReceiver,
+                new android.content.IntentFilter(android.bluetooth.BluetoothAdapter.ACTION_STATE_CHANGED));
+    }
 
     /** 【doc/54 P-D】车机 Wi-Fi 底层就绪判定（假开启拦截的第一道门） */
     private boolean isCarWifiReady() {
@@ -818,6 +861,13 @@ public class CarLinkService extends Service {
             } catch (Exception ignored) {
             }
             wifiStateReceiver = null;
+        }
+        if (btStateReceiver != null) {
+            try {
+                unregisterReceiver(btStateReceiver);
+            } catch (Exception ignored) {
+            }
+            btStateReceiver = null;
         }
         stopJumpCmdScan();
         // 热点 reservation 泄漏防护（01:1x 实测）：跳板热点开着时 force-stop/重建，
