@@ -136,12 +136,19 @@ public class HostService extends Service {
     // 【2026-12-08 用户指令 2/4】5555 未固化期间持续广播 hotspot_open（车机据此顺延 LOH 计时）；
     // 固化后停发并广播 hotspot_ready（车机关热点重建 GO）
     private int fsmJumpAdvSeq;
+    /** 【doc/56 指令 1】跳板灰度开关（默认 true=纯直连）：debug 广播 TOGGLE_JUMP 或
+     *  adb `am broadcast` 切换并持久化；jumpDisabled=false 秒级回滚跳板救援链 */
+    private volatile boolean jumpDisabled;
+    private long lastCarWifiHintTs; // 0xE1 提示节流（60s）
     private boolean fsmJumpCloseSent;
     private final Runnable fsmJumpAdvTask = new Runnable() {
         @Override
         public void run() {
             if (!fsmMode || fsm == null || bleClient == null) {
                 return; // 非 FSM 模式自停
+            }
+            if (jumpDisabled) {
+                return; // 【doc/56 指令 1】灰度纯直连模式：不发跳板请求广播（自停）
             }
             if (tcpipResidentThisBoot) {
                 // 【用户指令 4】固化 → 停发 hotspot_open + 发关闭热点广播（一次性）
@@ -463,7 +470,9 @@ public class HostService extends Service {
                 fsmLastGoIp = goIp;
                 fsmLastDataPort = dataPort;
                 fsmLastOwnerMac = ownerMac;
-                fsm.postEvent(HostStateMachine.EventType.BLE_ADV_HIT, (byte) 0x01);
+                // 【doc/56 指令 2】状态字节统一常量（0x01=GO_READY）
+                fsm.postEvent(HostStateMachine.EventType.BLE_ADV_HIT,
+                        (byte) Protocol.BLE_ADV_STATE_GO_READY);
             } else {
                 new Thread(() -> onBleCreds(ssid, pwd, goIp, dataPort), "p2p-flow").start();
             }
@@ -471,6 +480,23 @@ public class HostService extends Service {
         // 热点跳板（2026-12-04 用户协议终版）：凭证经 GATT read 特征到手 → specifier 连热点
         bleClient.setHotspotCallback((ssid, pwd) ->
                 new Thread(() -> onJumpHotspotCreds(ssid, pwd), "hotspot-jump").start());
+        // 【doc/55 H7/0xE1】车机状态广播通道：0xE1 Wi-Fi 离线 → 节流提示用户开关车机 Wi-Fi
+        bleClient.setCarStateCallback(state -> {
+            if (state == Protocol.BLE_ADV_STATE_WIFI_DISABLED) {
+                long now = android.os.SystemClock.elapsedRealtime();
+                if (now - lastCarWifiHintTs > 60_000) {
+                    lastCarWifiHintTs = now;
+                    Diag.bp("CAR.WIFI.离线提示", "车机广播 0xE1 → 提示用户开关车机 Wi-Fi（60s 节流）");
+                    notifyCarWifiDisabled();
+                } else {
+                    Diag.bp("CAR.WIFI.离线提示", "0xE1 节流窗口内，跳过提示");
+                }
+            }
+            // 0x00（建群中）：勿扰，静默等待（FSM H_BLE_SCANNING 无需事件）
+        });
+        // 【doc/56 指令 1】灰度开关初始化 + 调试广播切换（仅 debug 构建响应）
+        jumpDisabled = prefs.getBoolean("jumpDisabled", true);
+        registerJumpToggleReceiver();
         if (fsmMode) {
             initFsm(); // FSM onEnter(H_BLE_SCANNING) 内自行 startBleScan + probe
         } else {
@@ -550,13 +576,15 @@ public class HostService extends Service {
                     // WIRELESS_OFF（无线调试关）——零行为变化（失败仍走跳板）。
                     if (!ok) {
                         pairingProbeExecutor.execute(() -> {
-                            boolean r = false;
+                            int disc = 0;
                             try {
-                                r = tryLocalTlsDiscovery(AdbKeyManager.ensure(HostService.this));
+                                disc = tryLocalTlsDiscovery(AdbKeyManager.ensure(HostService.this));
                             } catch (Exception e2) {
                                 Diag.bp("PROBE.本地发现", "入口异常（走跳板）: " + e2);
                             }
-                            fsm.postEvent(HostStateMachine.EventType.PROBE_RESULT, r);
+                            // 【doc/56 指令 3】disc==2（NEED_PAIRING）时 discovery 内部已投
+                            // FSM 锁定态，此处只回 PROBE_RESULT=false 刷新探测标志，防双事件竞态
+                            fsm.postEvent(HostStateMachine.EventType.PROBE_RESULT, disc == 1);
                         });
                         return; // PROBE_RESULT 由 pairingProbeExecutor 回投
                     }
@@ -712,8 +740,15 @@ public class HostService extends Service {
                         credPre = null;
                     }
                     if (!probeOk) {
-                        boolean chain = goDirectConnectChain();
-                        if (!chain) {
+                        // 【doc/56 指令 3】三态：1=固化成功继续 / 2=NEED_PAIRING 已接管 FSM
+                        //（绝不发 LINK_LOST——否则在途失败事件会把用户踢出 H_NEED_PAIRING
+                        // 锁定态，HostService.java:715 竞态实锤）/ 0=失败走 LINK_LOST
+                        int chain = goDirectConnectChain();
+                        if (chain == 2) {
+                            Diag.bp("DIRECT.链", "NEED_PAIRING 已接管状态机 → 保持 GO 网络等待配对");
+                            return;
+                        }
+                        if (chain == 0) {
                             Diag.bp("DIRECT.链", "直连失败 → LINK_LOST（跳板降级救援）");
                             fsm.postEvent(HostStateMachine.EventType.LINK_LOST, null);
                             return;
@@ -824,6 +859,17 @@ public class HostService extends Service {
                         Diag.bp("改造2-3.驱动复位", "失败: " + e.getClass().getSimpleName() + ": " + e.getMessage());
                     }
                 });
+            }
+
+            @Override
+            public boolean isJumpDisabled() {
+                return jumpDisabled;
+            }
+
+            @Override
+            public void onNeedPairing() {
+                // 【doc/55 H5】H_NEED_PAIRING 进入钩子：通知引导（GO 网络保持在线）
+                notifyPairingNeeded();
             }
         });
         fsm.start();
@@ -1755,6 +1801,18 @@ public class HostService extends Service {
         return s == null ? null : s.jumpNetwork;
     }
 
+    /**
+     * 【doc/56 指令 3】配对完成 → FSM 解锁：H_NEED_PAIRING --PAIRING_DONE--> H_P2P_CONNECTING
+     * （重走直连固化；GO 网络全程在线）。非 FSM 模式 no-op（旧静态入口互不干扰）。
+     */
+    public static void notifyPairingDone() {
+        HostService s = sInstance;
+        if (s != null && s.fsmMode && s.fsm != null) {
+            Diag.bp("APP.PAIRING_DONE", "配对成功 → 投递 PAIRING_DONE（解锁 H_NEED_PAIRING）");
+            s.fsm.postEvent(HostStateMachine.EventType.PAIRING_DONE, null);
+        }
+    }
+
     /** 配对成功后立即重跑激活链（免等下一轮窗口；RSA/配对信任已建立，直连闭环） */
     public static void triggerJumpActivation() {
         HostService s = sInstance;
@@ -2118,6 +2176,57 @@ public class HostService extends Service {
      * WIRELESS_OFF（L0/L1 空=wifi 未连或无线调试关）。全程蓝图埋点，**零行为变化**
      *（失败仍 return false 走跳板——P1 仅观测）。
      */
+    /** 跳板灰度调试开关接收器（doc/56 指令 1；仅 debug 构建响应，生产构建忽略） */
+    private android.content.BroadcastReceiver jumpToggleReceiver;
+
+    private void registerJumpToggleReceiver() {
+        if (jumpToggleReceiver != null) {
+            return;
+        }
+        jumpToggleReceiver = new android.content.BroadcastReceiver() {
+            @Override
+            public void onReceive(Context context, Intent intent) {
+                boolean debuggable = (getApplicationInfo().flags
+                        & android.content.pm.ApplicationInfo.FLAG_DEBUGGABLE) != 0;
+                if (!debuggable) {
+                    Diag.bp("JUMP.灰度", "TOGGLE_JUMP 收到但非 debug 构建 → 忽略");
+                    return;
+                }
+                boolean disable = !"on".equals(intent.getStringExtra("state"));
+                jumpDisabled = disable;
+                prefs.edit().putBoolean("jumpDisabled", disable).apply();
+                Diag.bp("JUMP.灰度", "TOGGLE_JUMP state=" + intent.getStringExtra("state")
+                        + " → jumpDisabled=" + disable + "（prefs 持久化，下轮 FSM 分支生效）");
+            }
+        };
+        registerReceiver(jumpToggleReceiver, new android.content.IntentFilter(
+                "com.hchenpan.carplay.host.TOGGLE_JUMP"));
+    }
+
+    /** 【doc/55 H7/0xE1】车机 Wi-Fi 离线用户提示（与 notifyPairingNeeded 同构） */
+    private void notifyCarWifiDisabled() {
+        try {
+            android.app.NotificationManager nm =
+                    (android.app.NotificationManager) getSystemService(Context.NOTIFICATION_SERVICE);
+            if (nm == null) {
+                return;
+            }
+            String ch = "car_wifi_hint";
+            nm.createNotificationChannel(new NotificationChannel(ch, "车机 Wi-Fi 状态",
+                    android.app.NotificationManager.IMPORTANCE_DEFAULT));
+            android.app.Notification notif = new Notification.Builder(this, ch)
+                    .setContentTitle("车机 Wi-Fi 模组离线")
+                    .setContentText("请在车机下拉栏【关闭再打开 Wi-Fi】，系统将自动恢复互联")
+                    .setSmallIcon(android.R.drawable.stat_notify_error)
+                    .setAutoCancel(true)
+                    .build();
+            nm.notify(2003, notif);
+            Diag.bp("APP.车机Wi-Fi提醒", "0xE1 提示通知已发");
+        } catch (Throwable t) {
+            Diag.bp("APP.车机Wi-Fi提醒", "通知异常（忽略）: " + t);
+        }
+    }
+
     private void notifyPairingNeeded() {
         try {
             android.app.NotificationManager nm =
@@ -2145,7 +2254,12 @@ public class HostService extends Service {
         }
     }
 
-    private boolean tryLocalTlsDiscovery(AdbKeyManager.AdbCredentials cred) {
+    /**
+     * 【doc/56 指令 3】三态返回：1=TLS_TRUSTED（固化成功）/ 2=NEED_PAIRING（已投递
+     * FSM 锁定态，调用方严禁再投 LINK_LOST）/ 0=WIRELESS_OFF 或试连失败。
+     * 原 boolean 版把 NEED_PAIRING 与普通失败混为一谈 → 上层拆网打断配对（doc/55 H5）。
+     */
+    private int tryLocalTlsDiscovery(AdbKeyManager.AdbCredentials cred) {
         try {
             if (p2pClient == null) {
                 p2pClient = new PhoneP2pClient(this);
@@ -2169,7 +2283,7 @@ public class HostService extends Service {
                 // 【三态】WIRELESS_OFF——wifi 未连或无线调试关（L0/L1 均无发现）
                 Diag.bp("PAIR.状态判定", "WIRELESS_OFF（wlan0Ip=" + wlanIp
                         + " 候选=" + dedup + "）——无线调试关或 wifi 未连");
-                return false;
+                return 0;
             }
             for (int port : dedup) {
                 if (port == 5555 || port == 5037 || port == 27184 || port == 27185
@@ -2190,25 +2304,31 @@ public class HostService extends Service {
                             adbClient = c2;
                         }
                         Diag.bp("PROBE.本地发现", "固化成功（tcpip:5555 驻留）-> 本机发现快路径闭环");
-                        return true;
+                        return 1;
                     }
                 } catch (io.github.muntashirakon.adb.AdbPairingRequiredException pre) {
-                    // 【三态】NEED_PAIRING——libadb 内置未配对语义（精确，比手写 SSLSocket 探针直接）
+                    // 【doc/56 指令 3】NEED_PAIRING——libadb 内置未配对语义（精确，比手写
+                    // SSLSocket 探针直接）。立即接管：投 FSM 锁定态 + return 2（调用方
+                    // 严禁再投 LINK_LOST 拆网——原 doc/55 H5 死循环根源）
                     Diag.bp("PAIR.状态判定", "NEED_PAIRING wlan0:" + port
                             + "（AdbPairingRequired msg=" + (pre.getMessage() == null ? ""
                             : pre.getMessage().substring(0, Math.min(pre.getMessage().length(), 60)))
-                            + "）——首装配对引导信号（P1 仅观测，零行为变化）");
+                            + "）→ 投递 FSM 锁定态（保持 GO 网络不拆）");
                     notifyPairingNeeded();
+                    if (fsmMode && fsm != null) {
+                        fsm.postEvent(HostStateMachine.EventType.NEED_PAIRING, null);
+                    }
+                    return 2;
                 } catch (Exception pe) {
                     Diag.bp("PROBE.本地发现", "wlan0:" + port + " 排除（"
                             + pe.getClass().getSimpleName() + "——配对端口/未信任/非 adbd）");
                 }
             }
             Diag.bp("PROBE.本地发现", "候选全部试连失败（NEED_PAIRING 或网络态）-> 走跳板");
-            return false;
+            return 0;
         } catch (Throwable t) {
             Diag.bp("PROBE.本地发现", "异常（走跳板）: " + t);
-            return false;
+            return 0;
         }
     }
 
@@ -2292,7 +2412,12 @@ public class HostService extends Service {
      *
      * @return true=5555 已驻留（后续走 SHELL 通道）；false=失败（LINK_LOST → 跳板救援）
      */
-    private boolean goDirectConnectChain() {
+    /**
+     * 【doc/56 指令 3】直连链三态返回：1=固化成功 / 2=NEED_PAIRING 已接管（调用方
+     * 严禁投 LINK_LOST）/ 0=失败。原 boolean 版在配对异常时也会 false → LINK_LOST
+     * 拆网踢出 H_NEED_PAIRING 锁定态（HostService.java:715 竞态实锤）。
+     */
+    private int goDirectConnectChain() {
         try {
             AdbKeyManager.AdbCredentials cred = AdbKeyManager.ensure(HostService.this);
             // ① wifi 检查/连接（GO suggestion）
@@ -2306,13 +2431,13 @@ public class HostService extends Service {
                         : prefs.getString("lastGoPwd", null);
                 if (ssid == null || pwd == null) {
                     Diag.bp("DIRECT.wifi连接", "wlan0 无 IP 且无持久化凭证 → 直连链失败");
-                    return false;
+                    return 0;
                 }
                 Diag.bp("DIRECT.wifi连接", "wlan0 无 IP → 提交 GO suggestion（凭证来源="
                         + (fsmLastSsid != null ? "BLE命中" : "prefs持久化") + "）");
                 if (!submitGoSuggestion(ssid, pwd)) {
                     Diag.bp("DIRECT.wifi连接", "suggestion 提交失败 → 直连链失败");
-                    return false;
+                    return 0;
                 }
                 boolean got = false;
                 for (int i = 0; i < 15 && !got; i++) {
@@ -2325,18 +2450,18 @@ public class HostService extends Service {
                 }
                 if (!got) {
                     Diag.bp("DIRECT.wifi连接", "15s 未拿 IP → 直连链失败（走跳板）");
-                    return false;
+                    return 0;
                 }
             } else {
                 Diag.bp("DIRECT.wifi连接", "wlan0 已有 IP=" + wlanIp + "（autojoin/supplicant 保连）");
             }
             // ② toggle 点亮无线调试（wifi IP 就绪态生效——步骤 1 实测定案）
             appToggleWirelessAdb();
-            // ③ 轻量发现 + TLS 自连 + 固化
+            // ③ 轻量发现 + TLS 自连 + 固化（三态直通：1 成功 / 2 NEED_PAIRING 接管 / 0 失败）
             return tryLocalTlsDiscovery(cred);
         } catch (Throwable t) {
             Diag.bp("DIRECT.链", "异常: " + t);
-            return false;
+            return 0;
         }
     }
 

@@ -7,6 +7,7 @@ import android.os.Handler;
 import android.os.HandlerThread;
 import android.util.Log;
 
+import com.hchenpan.carplay.common.Protocol;
 import com.hchenpan.carplay.host.adb.Diag;
 
 /**
@@ -27,18 +28,22 @@ public class HostStateMachine {
         H_BLE_SCANNING,
         H_JUMP_REQ_HOTSPOT,
         H_PROVISIONING,
-        H_JUMP_SOLIDIFYING,  // AXIOM-0: 唯一允许在 LOH 普通热点内激活 adbwifi 的状态
+        H_JUMP_SOLIDIFYING,  // AXIOM-0: 唯一允许在 LOH 普通热点内激活 adbwifi 的状态（仅灰度回滚可达）
         H_P2P_CONNECTING,    // AXIOM-0: 纯净 WLAN 直连 (p2p0) 数据面建立，严禁激活 adbwifi
+        H_NEED_PAIRING,      // 【doc/56 指令 3】锁定态：已连 GO 但 adbd 未信任证书——保持网络不断开，
+                             // 引导 6 位码配对（绝不 disconnectP2pSafely）
         H_STREAMING          // AXIOM-0: 纯净数据面推流，严禁激活 adbwifi
     }
 
     public enum EventType {
         START,
         PROBE_RESULT,          // payload=Boolean（CNXN 全握手结果）
-        BLE_ADV_HIT,           // payload=Byte（广播 State：0x01 GO / 0x02 热点 / 0x00 勿扰）
+        BLE_ADV_HIT,           // payload=Byte（Protocol.BLE_ADV_STATE_*：0x01 GO / 0x02 热点 / 0x00 勿扰；0xE1 由 onCarStateAdv 通道处理不经此）
         HOTSPOT_CREDS_READY,
         NEED_PROVISIONING,
         PROVISIONING_DONE,
+        NEED_PAIRING,          // 【doc/55 H5 修复】AdbPairingRequiredException → 锁定配对（不拆网）
+        PAIRING_DONE,          // 6 位码配对完成 → 回 H_P2P_CONNECTING 完成固化
         SOLIDIFY_SUCCESS,
         OFFLOAD_COMPLETED,     // 卸载五步时序完成（HotspotOffloadHelper 回投）
         P2P_READY,             // payload=String（goIp）
@@ -69,6 +74,8 @@ public class HostStateMachine {
         void launchCarLinkServerAndHeartbeat(); // CLI 契约拉起 + 三级心跳（失败→RUNTIME_5555_LOST）
         void killServerProcessSafely();         // pkill -f com.carlink.server.Main
         void resetWifiStack();                  // 【改造 2-3】svc wifi disable/enable 驱动级冷复位（经 5555 shell）
+        boolean isJumpDisabled();               // 【doc/56 指令 1】跳板灰度开关（true=纯直连，永不降级跳板）
+        void onNeedPairing();                   // 【doc/55 H5】进入 H_NEED_PAIRING 时引导配对 UI（通知/弹框）
     }
 
     private final Context context;
@@ -148,8 +155,8 @@ public class HostStateMachine {
                     transitionTo(State.H_JUMP_SOLIDIFYING);
                 } else if (event.type == EventType.BLE_ADV_HIT) {
                     byte advState = (byte) event.payload;
-                    if (advState == 0x00) {
-                        Diag.bp("R2.勿扰", "adv State=0x00 丢弃");
+                    if (advState == Protocol.BLE_ADV_STATE_CREATING) {
+                        Diag.bp("R2.勿扰", "adv State=0x00（车机建群中）静默等待");
                         return;                // 射频切频勿扰期严格丢弃
                     }
                     if (System.currentTimeMillis() - lastP2pFailTs < 3000) {
@@ -162,16 +169,16 @@ public class HostStateMachine {
                         // 【doc/31 主链重构 2026-12-09】未固化 → **直连优先**（H_P2P_CONNECTING
                         // 的直连链：wifi suggestion + toggle + 发现 + TLS 固化）；
                         // 连续 2 次直连失败（p2pFailStreak≥2）才降级跳板（B-2 救援）。
-                        // 跳板从默认路径降级为"直连失败后的救援"——对齐 doc/27 后的主链架构
-                        if (p2pFailStreak < 2) {
+                        // 【doc/56 指令 1】jumpDisabled=true（默认灰度）→ 永不降级跳板
+                        if (hooks.isJumpDisabled() || p2pFailStreak < 2) {
                             Diag.bp("B-2R", "未固化 → 直连优先（H_P2P_CONNECTING：wifi suggestion+toggle+固化），"
-                                    + "streak=" + p2pFailStreak);
+                                    + "streak=" + p2pFailStreak + (hooks.isJumpDisabled() ? "（jumpDisabled 灰度）" : ""));
                             transitionTo(State.H_P2P_CONNECTING);
                         } else {
                             Diag.bp("B-2", "直连失败×" + p2pFailStreak + " → 降级跳板 H_JUMP_REQ_HOTSPOT（救援）");
                             transitionTo(State.H_JUMP_REQ_HOTSPOT);
                         }
-                    } else if (advState == 0x01) {
+                    } else if (advState == Protocol.BLE_ADV_STATE_GO_READY) {
                         Diag.bp("B-3", "5555 已固化 → H_P2P_CONNECTING（场景B 步3，原生直连）");
                         transitionTo(State.H_P2P_CONNECTING);
                     }
@@ -220,6 +227,13 @@ public class HostStateMachine {
                 if (event.type == EventType.P2P_READY) {
                     p2pFailStreak = 0; // 成功归零
                     transitionTo(State.H_STREAMING);
+                } else if (event.type == EventType.NEED_PAIRING) {
+                    // 【doc/55 H5 修复 / doc/56 指令 3】已连上 GO 但 adbd 未信任证书 →
+                    // 锁定 H_NEED_PAIRING：保持 GO 网络在线供用户输入 6 位配对码，
+                    // 严禁 disconnectP2pSafely（原缺陷：异常走 return false → LINK_LOST
+                    // 拆网 → 配对窗口被打断的死循环根源）
+                    Diag.bp("FSM.配对锁定", "NEED_PAIRING @H_P2P_CONNECTING → 保持 GO 网络，引导 6 位码配对");
+                    transitionTo(State.H_NEED_PAIRING);
                 } else if (event.type == EventType.WATCHDOG_TIMEOUT || event.type == EventType.LINK_LOST) {
                     lastP2pFailTs = System.currentTimeMillis(); // 【DT50-13】3s 冷却锚点
                     p2pFailStreak++;
@@ -230,6 +244,21 @@ public class HostStateMachine {
                         hooks.resetWifiStack();
                         p2pFailStreak = 0;
                     }
+                    transitionTo(State.H_BLE_SCANNING);
+                }
+                break;
+
+            case H_NEED_PAIRING:
+                if (event.type == EventType.PAIRING_DONE) {
+                    // 【doc/56 指令 3】6 位码配对成功 → 重走直连固化（GO 网络全程在线，
+                    // 秒级完成 tcpip:5555 固化 → SHELL → P2P_READY）
+                    Diag.bp("FSM.配对完成", "PAIRING_DONE → H_P2P_CONNECTING（继续固化与入网）");
+                    transitionTo(State.H_P2P_CONNECTING);
+                } else if (event.type == EventType.LINK_LOST || event.type == EventType.WATCHDOG_TIMEOUT) {
+                    // 仅 GO 真正断开（LINK_LOST）或 300s 兜底超时才退扫描；
+                    // 配对期间的链路失败事件已由 goDirectConnectChain 三态返回拦截（不上抛）
+                    Diag.bp("FSM.配对退出", event.type + " @H_NEED_PAIRING → 回扫描");
+                    hooks.disconnectP2pSafely();
                     transitionTo(State.H_BLE_SCANNING);
                 }
                 break;
@@ -296,6 +325,12 @@ public class HostStateMachine {
                 //（办公室打印机等干扰源：每候选 connect+IP 超时 ~18s，收敛 ≤3 轮）
                 armWatchdog(90_000);
                 hooks.connectP2pGoNative();
+                break;
+            case H_NEED_PAIRING:
+                // 【doc/55 H5】保持 GO Wi-Fi 连接，引导用户配对（5 分钟充裕窗口；
+                // 链路失败事件由 goDirectConnectChain 三态返回拦截，不会误踢出本态）
+                armWatchdog(300_000);
+                hooks.onNeedPairing();
                 break;
             case H_STREAMING:
                 if (isRemoteMicActive) { // 【4A-4/Q-J】断链重拉防御性复位（与 transitionTo 出口收口双保险）

@@ -463,6 +463,9 @@ public class MainActivity extends Activity {
                             log("跳板活跃 → 热点网络上激活 5555…");
                             HostService.triggerJumpActivation();
                         } else {
+                            // 【doc/56 指令 3】FSM 模式：投递 PAIRING_DONE 解锁 H_NEED_PAIRING
+                            //（非 FSM 模式内部 no-op，随后 connect() 走旧路互不干扰）
+                            HostService.notifyPairingDone();
                             HostService.connect();
                         }
                         return;

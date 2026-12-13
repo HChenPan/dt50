@@ -470,12 +470,16 @@ public class FloatService extends Service {
     }
 
     /** 只更新渲染目标引用；setOutputSurface 一律由解码线程 syncRenderTarget 应用（单线程独占，避免并发换面） */
+    /** 【doc/55 V1】Surface 切换平移失步根治标志：切换渲染面时置位，decodeLoop 顶部消费清队 */
+    private volatile boolean clearLatencyQueueRequested;
+
     private void switchRenderSurface(Surface newSurface) {
         if (newSurface != null) {
             activitySurface = newSurface;
             currentSurface = newSurface;
             // 全屏面接管渲染：【多屏裁定】面板窗口真移除（贴边负坐标隐藏在多屏车机会泄漏到
             // 第二屏——用户实证）；把手由全屏 Activity 内边缘条承担；暂停过的推流此时恢复
+            clearLatencyQueueRequested = true; // 切换渲染面 → 标记清空延迟队列（防平移失步）
             resumeVideoIfPaused();
             detachPanelForFullscreen();
         } else {
@@ -485,6 +489,7 @@ public class FloatService extends Service {
             Surface ps = bestSurfaceOrNull();
             if (ps != null) {
                 currentSurface = ps;
+                clearLatencyQueueRequested = true; // 回落面板渲染 → 标记清空延迟队列
             }
         }
     }
@@ -1570,6 +1575,14 @@ public class FloatService extends Service {
                 videoGate = new com.hchenpan.carplay.common.video.VideoLatencyGate(videoLatencyBudgetMs);
                 long lastGateStatsTs = 0;
                 while (codec == c && serviceRunning && !reconfigure) {
+                    if (clearLatencyQueueRequested) {
+                        // 【doc/55 V1】平移失步根治：setOutputSurface 切换瞬间在途帧可能被
+                        // 底层丢弃 → FIFO 与输出错位（队列不增长，深度>64 守卫永不触发，
+                        // 只能等 10s 荒谬年龄清队）→ 切换时主动清空，消除整类风险
+                        clearLatencyQueueRequested = false;
+                        pendingArrivals.clear();
+                        Diag.bp("H-CAM.切换清队", "渲染 Surface 切换 → 主动清空 pendingArrivals");
+                    }
                     syncRenderTarget(c);
                     VideoParser.Frame f;
                     try {
@@ -2094,6 +2107,14 @@ public class FloatService extends Service {
                 Diag.bp("H-CAM.延迟门快照", g == null ? "gate=null（无活动解码会话）"
                         : "budget=" + g.getBudgetMs() + "ms dropped=" + g.getDroppedCount()
                         + " lastAge=" + g.getLastAgeMs() + "ms maxAge=" + g.getMaxAgeMs() + "ms");
+                return;
+            }
+            // ──【doc/56 专家核准指令 1】jump=off|on 跳板灰度开关（默认 off=纯直连）──
+            if (cmd.startsWith("jump=")) {
+                String v = cmd.substring("jump=".length()).trim();
+                boolean enableJump = "on".equals(v);
+                CarLinkService.setJumpDisabledPersistent(this, !enableJump);
+                Diag.bp("CAR.JUMP.开关", "CMD jump=" + v + " → jumpDisabled=" + (!enableJump));
                 return;
             }
             // ──【4B-0 诊断】tab=程序化触发把手点击处理（与物理点击同一 handler，闪退/无效分流定位）──

@@ -20,6 +20,7 @@ import android.os.Handler;
 import android.os.Looper;
 import android.os.ParcelUuid;
 
+import com.hchenpan.carplay.common.Protocol;
 import com.hchenpan.carplay.host.adb.Diag;
 import com.hchenpan.carplay.host.adb.LogServer;
 import org.json.JSONObject;
@@ -49,15 +50,25 @@ public final class PhoneBleClient {
         void onCreds(String ssid, String pwd, String goIp, int dataPort, String ownerMac);
     }
 
+    /** 【doc/55 H7/0xE1】车机状态广播回调（0x00 建群中勿扰 / 0xE1 Wi-Fi 离线提示；HostService 注入） */
+    public interface CarStateCallback {
+        void onCarStateAdv(byte state);
+    }
+
     /** 热点跳板回调（凭证经 GATT read 特征到手后触发；HostService 注入） */
     public interface HotspotCallback {
         void onHotspotCreds(String ssid, String pwd);
     }
 
     private volatile HotspotCallback hotspotCb;
+    private volatile CarStateCallback carStateCb;
 
     public void setHotspotCallback(HotspotCallback cb) {
         this.hotspotCb = cb;
+    }
+
+    public void setCarStateCallback(CarStateCallback cb) {
+        this.carStateCb = cb;
     }
 
     /** 热点跳板模式（2026-12-04 用户方案）：无 WRITE_SECURE/5555 时，命中走 GATT 请求车机开热点 */
@@ -393,6 +404,21 @@ public final class PhoneBleClient {
                 // ⓪ 先解析广播：热点连接由 HostService 内置凭证发起（flag=1 广播已废弃——
                 // MTK 热点开启期间 BLE 广播被共存抑制，凭证/标志均不可靠）
                 String[] creds = parseAdvCreds(result);
+                // ⓪'【doc/55 H7/0xE1】状态字节前置处理（doc/56 指令 2 统一常量）：
+                // 0x00=车机建群中（勿扰，严禁盲发/GATT 连接）；0xE1=车机 Wi-Fi 离线（提示用户）
+                byte[] adv0 = result.getScanRecord() == null ? null
+                        : result.getScanRecord().getManufacturerSpecificData(0x0059);
+                if (adv0 != null && adv0.length >= 1 && creds == null) {
+                    byte st = adv0[0];
+                    if (st == Protocol.BLE_ADV_STATE_CREATING
+                            || st == Protocol.BLE_ADV_STATE_WIFI_DISABLED) {
+                        CarStateCallback scb = carStateCb;
+                        if (scb != null) {
+                            scb.onCarStateAdv(st);
+                        }
+                        return; // 车机未就绪或 Wi-Fi 假开启：绝不触发无效 GATT 连接或跳板
+                    }
+                }
                 // ① 跳板模式：GATT 是热点期间唯一实证存活的通道（specifier 300ms 被拆、
                 // 广播被抑制、notify 死路）——write hotspot_open 指令 → read 凭证特征。
                 // 退出跳板唯一由"跳板完成分支 setJumpMode(false)"管理（00:5x 教训：
@@ -413,8 +439,8 @@ public final class PhoneBleClient {
                 // ② 优先：广播直携凭证解析（2026-12-03，零 GATT——MTK 蓝牙栈踢 GATT 连接的根治）
                 if (creds != null) {
                     int flag = Integer.parseInt(creds[4]);
-                    if (flag == 1) {
-                        // 非跳板模式收到热点广播：忽略（60s 后车机自动关热点恢复 GO 广播）
+                    if (flag == (Protocol.BLE_ADV_STATE_HOT_READY & 0xFF)) {
+                        // 非跳板模式收到热点广播（0x02）：忽略（车机关热点后恢复 GO 广播）
                         return;
                     }
                     if (!fsmContinuous) {
@@ -764,13 +790,27 @@ public final class PhoneBleClient {
             }
             byte[] p = r.getScanRecord().getManufacturerSpecificData(0x0059);
             byte[] s = r.getScanRecord().getManufacturerSpecificData(0x005A);
-            if (p == null || s == null || p.length < 7 || s.length < 2) {
+            if (p == null || p.length < 1 || s == null || s.length < 2) {
                 return null;
             }
+            // 【doc/56 指令 2】flag 语义统一 Protocol.BLE_ADV_STATE_*：
+            // 0x01 GO_READY = 主包直携 goIp+port；0x02 HOT_READY = 凭证仅在响应段（灰度回滚）
             int flag = p[0] & 0xFF;
-            String goIp = (p[1] & 0xFF) + "." + (p[2] & 0xFF) + "." + (p[3] & 0xFF) + "."
-                    + (p[4] & 0xFF);
-            int port = (p[5] & 0xFF) | ((p[6] & 0xFF) << 8);
+            String goIp;
+            int port;
+            if (flag == (Protocol.BLE_ADV_STATE_GO_READY & 0xFF)) {
+                if (p.length < 7) {
+                    return null;
+                }
+                goIp = (p[1] & 0xFF) + "." + (p[2] & 0xFF) + "." + (p[3] & 0xFF) + "."
+                        + (p[4] & 0xFF);
+                port = (p[5] & 0xFF) | ((p[6] & 0xFF) << 8);
+            } else if (flag == (Protocol.BLE_ADV_STATE_HOT_READY & 0xFF)) {
+                goIp = "0.0.0.0"; // 跳板凭证无 goIp（手机连热点后由 DHCP 分配）
+                port = 0;
+            } else {
+                return null; // 未知 flag（防御）→ 调用方走 GATT fallback
+            }
             int ssidLen = s[0] & 0xFF;
             if (s.length < 1 + ssidLen + 1) {
                 return null;

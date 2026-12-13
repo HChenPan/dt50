@@ -51,6 +51,13 @@ public final class Protocol {
 
     // ── 全局配置 ──
     public static final int DATA_PORT = 27183;
+
+    // ── BLE 广播主包状态字节（Manufacturer ID 0x0059 首字节，doc/56 §四.2 双端同构建强对齐）──
+    // wire 层与 FSM 层共用本套常量，消除两层映射转换（专家核准指令 2）
+    public static final byte BLE_ADV_STATE_CREATING = 0x00;            // GO 建群中（手机静默等待，勿扰）
+    public static final byte BLE_ADV_STATE_GO_READY = 0x01;            // GO 就绪（后跟 4B goIp + 2B port，响应段直携 SSID/PWD）
+    public static final byte BLE_ADV_STATE_HOT_READY = 0x02;           // 跳板热点就绪（仅 jumpDisabled=false 灰度回滚；凭证在响应段 0x005A）
+    public static final byte BLE_ADV_STATE_WIFI_DISABLED = (byte) 0xE1; // 车机 Wi-Fi 底层离线（假开启，引导用户开关一次 Wi-Fi）
     public static final String SRV_VER = "2.4";
     public static final String SERVER_CLASS = "com.genymobile.scrcpy.Server";
 

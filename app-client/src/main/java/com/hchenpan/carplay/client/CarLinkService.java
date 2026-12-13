@@ -17,6 +17,8 @@ import android.os.Handler;
 import android.os.IBinder;
 import android.os.ParcelUuid;
 
+import com.hchenpan.carplay.common.Protocol;
+
 import java.net.Socket;
 import java.util.UUID;
 
@@ -35,7 +37,13 @@ public class CarLinkService extends Service {
     private P2pGroupOwner owner;
     private final Handler main = new Handler();
     private boolean p2pStarted;
-    private int watchdogRounds; // 广播周期重建计数（30 轮 = 5min）
+    private volatile boolean isCreatingGroup; // 阶梯在跑标志：watchdog 巡检仅群就绪后判死
+    /** 【doc/56 专家核准指令 1】跳板灰度开关（默认 true=关跳板走纯直连）：
+     *  CMD:jump=off|on 切换并持久化，jumpDisabled=false 秒级回滚跳板救援链 */
+    private volatile boolean jumpDisabled = true;
+    private int goRetryTicks;    // 独立计数器 1：建群失败慢速重试（3 轮 × 10s = 30s）
+    private int bleRefreshTicks; // 独立计数器 2：BLE 广播防静默死亡刷新（30 轮 × 10s = 5min）
+    private android.content.BroadcastReceiver wifiStateReceiver;
     private String credsJson; // GO 四元组 JSON（null=未就绪）
     /** 【E1】本机真实 P2P MAC（THIS_DEVICE_CHANGED 捕获；requestGroupInfo.getOwner() 在 Android 11 被掩码为 02:00:00:00:00:00） */
     private volatile String thisDeviceMac;
@@ -147,13 +155,10 @@ public class CarLinkService extends Service {
                 main.postDelayed(this, 10_000);
                 return;
             }
-            // 跳板期间暂停群管理（2026-12-04）：watchdog 误判重建会轮换 GO IP 并闪断
-            // GO 网络——手机侧 TCP 凭证连接与 specifier 入网全部被拆，跳板永远完不成
-            // 【2026-12-09 死锁修复】跳过的前提=手机仍在跳板流程中（持续 hotspot_open 广播
-            // 3s/次）。若 15s 未收到（手机 app 死亡/重启/固化后停发）→ LOH 空转 + GO 缺位
-            // = 双端死锁（12:1x 实测 10 分钟断联）→ 关 LOH 重建 GO，打破死锁。
-            // 手机固化后会正常发 hotspot_ready 关闭，15s 窗口足够覆盖正常固化流程。
-            if (hotspotJumpActive) {
+            // 跳板期间暂停群管理（仅灰度回滚模式 jumpDisabled=false 可达）：
+            // watchdog 误判重建会轮换 GO IP 并闪断 GO 网络
+            // 【2026-12-09 死锁修复】15s 未收到 hotspot_open → 关 LOH 重建 GO（打破双端死锁）
+            if (!jumpDisabled && hotspotJumpActive) {
                 if (System.currentTimeMillis() - lastHotspotOpenTs > 15_000) {
                     Diag.bp("CAR.JUMP.看门狗修复", "15s 未收到 hotspot_open（手机已离开/固化）"
                             + " → 关 LOH 重建 GO（打破双端死锁）");
@@ -163,41 +168,46 @@ public class CarLinkService extends Service {
                 main.postDelayed(this, 10_000);
                 return;
             }
-            if (p2pStarted && owner != null) {
+            if (!p2pStarted) {
+                // 【doc/54 P-B 修复】建群失败后的慢速自愈——原缺陷：p2pStarted=false 后本
+                // watchdog 永久空转，车机丧失全部建群能力（冷启动 wifi_on=0 死锁元凶之一）。
+                // Wi-Fi 在线且每 30s（3 轮）重试一次；Wi-Fi 离线交 registerWifiStateRecovery 自愈
+                if (isCarWifiReady() && ++goRetryTicks % 3 == 0) {
+                    Diag.bp("C-GO.慢速自愈", "p2pStarted=false 且 Wi-Fi 在线 → 30s 周期重试 startGo()");
+                    startGo();
+                }
+                main.postDelayed(this, 10_000);
+                return;
+            }
+            if (owner != null && !isCreatingGroup) {
+                // 群就绪后的存活巡检（isCreatingGroup=true = 阶梯在跑，严禁判死——
+                // 阶梯全程 ~40-60s，旧 10s 宽限不够，曾致阶梯中途被误判重建）
+                goRetryTicks = 0;
                 owner.checkGroupAlive(new P2pGroupOwner.Listener() {
                     @Override
                     public void onGroupReady(String ssid, String passphrase, String goIp, String ownerMac) {
-                        // 【doc/30 启动竞态回收 2026-12-09】GO 就绪瞬间回收竞态期 LOH——
-                        // boot 后 0.5s 内 GO 未就绪时守卫判据（isGoIfaceAlive）必然放行，
-                        // 竞态期跳板请求会成功拉起 LOH（AndroidShare_6771 僵尸实证 12:07:07），
-                        // 且手机持续请求顺延 600s 兜底 → 永不自关 → 双热点射频撕扯。
-                        // GO 就绪即回收（本进程 reservation 可关；跨进程系统残留仍需重启清）。
+                        // 【doc/30 启动竞态回收】GO 就绪瞬间回收竞态期 LOH（防双热点射频撕扯；
+                        // 本进程 reservation 可关，跨进程系统残留仍需重启清）
                         if (hotspotBootstrapper != null) {
                             hotspotBootstrapper.stopBootstrapHotspot();
-                            Diag.bp("C-LOH.竞态回收", "GO 就绪 → 回收竞态期 LOH（防双热点射频撕扯）");
                         }
-                        // 群健在
-                        // 广播周期重建：MTK 长时广播会被系统静默停掉（老 AdvertiseCallback 无停止
-                        // 回调，2026-12-03 实测 3.7h 后 mAdvertisingServiceUuids 已空）→ 5min 主动换新
-                        // 【2026-12-09 修复】跳板会话期间严禁重建——重建=GATT 服务数据库重建
-                        // → 手机缓存句柄失效 → 读凭证 Invalid Handle → 跳板卡死（02:4x 实测）
-                        if (++watchdogRounds % 30 == 0 && bleServer != null) {
+                        // 群健在：每 5 分钟仅刷新广播载荷防 MTK 蓝牙栈静默死亡——
+                        // 【doc/55 C3】绝不 stop()/start() 重建 GATT（手机端句柄失效根因，
+                        // doc/35 ㉔ Invalid Handle status=1 实锤）
+                        if (++bleRefreshTicks % 30 == 0 && bleServer != null) {
                             if (hotspotJumpActive) {
-                                Diag.bp("CAR.JUMP.跳过重建", "跳板会话中 → GATT 数据库保持稳定");
-                                watchdogRounds = 29; // 下一轮再查（跳板结束后立即重建）
+                                Diag.bp("CAR.JUMP.跳过刷新", "跳板会话中 → 广播保持稳定");
+                                bleRefreshTicks = 29;
                             } else {
-                                FloatService.plog("BLE 广播周期重建（防长时静默死亡）");
-                                bleServer.stop();
-                                bleServer.start();
+                                FloatService.plog("BLE 广播周期刷新（GATT 常驻不重建）");
+                                bleServer.refreshAdvertising();
                             }
                         }
                     }
 
                     @Override
                     public void onFailure(String msg) {
-                        // P12（2026-12-06）：startGo 后 10s 内不判死——closeJumpHotspotAndGo
-                        // → startGo 重建窗口期（createGroup 受理 ~0.6s）watchdog 探到"群未就绪"
-                        // 触发二次 createGroup（14:59:51-52 实测双重建竞态）
+                        // P12（2026-12-06）：startGo 后 10s 内不判死（重建窗口竞态）
                         if (System.currentTimeMillis() - lastStartGoTs < 10_000) {
                             Diag.event("carlink", "watchdog 判群丢失但 startGo 后 <10s（重建中）→ 跳过本轮");
                             return;
@@ -206,7 +216,8 @@ public class CarLinkService extends Service {
                         Diag.event("carlink", "watchdog判定群丢失→重建");
                         credsJson = null;
                         if (bleServer != null) {
-                            bleServer.stop(); // 建群从未成功时 bleServer 仍为 null（首次就绪才创建）
+                            bleServer.setAdvState(isCarWifiReady()
+                                    ? Protocol.BLE_ADV_STATE_CREATING : Protocol.BLE_ADV_STATE_WIFI_DISABLED);
                         }
                         p2pStarted = false;
                         startGo();
@@ -225,6 +236,7 @@ public class CarLinkService extends Service {
     @Override
     public void onCreate() {
         super.onCreate();
+        instance = this;
         // 【doc/28-范例2 E2 收敛 2026-12-08】原 P19 HIGH_PERF 锁（goWifiLock）已删除，
         // 射频保活统一由 P2pGroupOwner.acquireLowLatencyLock()（LOW_LATENCY，节点
         // C-GO.射频锁）管理。历史备注：P19 时代 HIGH_PERF 保障的是 2.4G P2P 链路
@@ -232,11 +244,19 @@ public class CarLinkService extends Service {
         // 零新增——删除后若出现 ARP/NUD 退化，回滚依据：HIGH_PERF tag "CarLink:GO"。
         Diag.bp("C-LS.射频锁收敛", "E2：HIGH_PERF 内联锁已移除，射频保活统一 LOW_LATENCY（P2pGroupOwner 持有）");
         hotspotBootstrapper = new LocalHotspotBootstrapper(this);
+        jumpDisabled = getSharedPreferences("carlink", MODE_PRIVATE)
+                .getBoolean("jumpDisabled", true);
         startAsForeground();
-        FloatService.plog("CarLinkService 启动（阶段三步骤 0+2 预检）");
+        FloatService.plog("CarLinkService 启动（纯直连模式 jumpDisabled=" + jumpDisabled + "）");
+        initBleServerEarly();        // 【doc/55 C2】BLE 常驻解耦：onCreate 即启动，不依赖 GO 就绪
+        registerWifiStateRecovery(); // 【doc/54 P-D】Wi-Fi 假开启门禁 + WIFI_STATE_ENABLED 监听自愈
         runGates();
         startGo();
-        startJumpCmdScan(); // 手机→车机跳板指令广播监听（对称通道，2026-12-04）
+        if (!jumpDisabled) {
+            startJumpCmdScan(); // 手机→车机跳板指令广播监听（仅灰度回滚模式，2026-12-04）
+        } else {
+            Diag.bp("CAR.JUMP.灰度", "jumpDisabled=true → 跳板指令扫描不启动（纯直连模式）");
+        }
         main.postDelayed(goWatchdog, 10_000);
         // GO 存在期间开放 27186 保活回显（防手机 NUD_FAILED）+ 跳板指令帧（用户协议）
         keepAliveServer.setHotspotListener(new GoKeepAliveEchoServer.HotspotListener() {
@@ -319,6 +339,127 @@ public class CarLinkService extends Service {
     private android.bluetooth.le.BluetoothLeScanner jumpScanner;
     private android.bluetooth.le.ScanCallback jumpScanCallback;
 
+    /** 【doc/54 P-D】车机 Wi-Fi 底层就绪判定（假开启拦截的第一道门） */
+    private boolean isCarWifiReady() {
+        android.net.wifi.WifiManager wm =
+                (android.net.wifi.WifiManager) getApplicationContext()
+                        .getSystemService(Context.WIFI_SERVICE);
+        return wm != null && wm.isWifiEnabled();
+    }
+
+    /**
+     * 【doc/55 C2 修复】BLE 服务前置常驻启动：无论 GO 是否就绪，手机端都能立即感知车机状态。
+     * 原缺陷：bleServer 的创建与 start() 被写在 onGroupReady 内——GO 建群失败期间车机零广播，
+     * 手机端盲发跳板广播死循环（doc/54 实测 540 次 cmd=1 / 零命中）。
+     */
+    private void initBleServerEarly() {
+        if (bleServer != null) {
+            return;
+        }
+        bleServer = new CarBleServer(this, () -> credsJson); // GO 未就绪由 credsJson=null 表达
+        // 手机→车机指令通道（热点跳板，灰度回滚模式专用）：兼容裸串与 JSON 两种格式
+        bleServer.setCommandHandler(cmd -> {
+            if (jumpDisabled) {
+                Diag.bp("CAR.JUMP.拦截", "jumpDisabled=true，忽略指令: " + cmd);
+                return;
+            }
+            String c = cmd == null ? "" : cmd.trim();
+            if (c.startsWith("{")) {
+                try {
+                    c = new org.json.JSONObject(c).optString("cmd");
+                } catch (Exception ignored) {
+                    c = "";
+                }
+            }
+            if ("hotspot_open".equals(c) || "hotspot_open:prov".equals(c)) {
+                Diag.bp("CAR.JUMP.gatt收到", c + "（GATT CTRL）→ openJumpHotspot（幂等+顺延计时）");
+                main.post(CarLinkService.this::openJumpHotspot);
+            } else if ("hotspot_close".equals(c) || "hotspot_ready".equals(c)
+                    || "hotspot_done".equals(c)) {
+                // hotspot_ready = 手机 5555 已固化（用户协议终态）；P11 兼容 hotspot_done
+                main.post(CarLinkService.this::closeJumpHotspotAndGo);
+            }
+        });
+        bleServer.setAdvState(isCarWifiReady()
+                ? Protocol.BLE_ADV_STATE_CREATING : Protocol.BLE_ADV_STATE_WIFI_DISABLED);
+        bleServer.start();
+        Diag.bp("C-BLE.常驻启动", "onCreate 前置启动（GATT 终身一次构建，状态字节随建群流转）");
+    }
+
+    /**
+     * 【doc/54 P-D】监听车机 Wi-Fi 底层状态：冷重启后 UI 显示开启、底层 wifi_on=0 的
+     * "假开启"态秒级自愈——WIFI_STATE_ENABLED 广播到达即自动重建；DISABLED 广播 0xE1 引导用户。
+     */
+    private void registerWifiStateRecovery() {
+        if (wifiStateReceiver != null) {
+            return;
+        }
+        wifiStateReceiver = new android.content.BroadcastReceiver() {
+            @Override
+            public void onReceive(Context context, Intent intent) {
+                int state = intent.getIntExtra(android.net.wifi.WifiManager.EXTRA_WIFI_STATE, -1);
+                if (state == android.net.wifi.WifiManager.WIFI_STATE_ENABLED) {
+                    Diag.bp("C-WIFI.自愈", "WIFI_STATE_ENABLED → 底层已唤醒，立即重置状态并建群");
+                    FloatService.plog("✓ 车机 Wi-Fi 已唤醒，正在自动建立投屏网络");
+                    goRetryTicks = 0;
+                    if (bleServer != null) {
+                        bleServer.setAdvState(Protocol.BLE_ADV_STATE_CREATING);
+                    }
+                    p2pStarted = false;
+                    isCreatingGroup = false;
+                    startGo();
+                } else if (state == android.net.wifi.WifiManager.WIFI_STATE_DISABLED) {
+                    Diag.bp("C-WIFI.离线", "WIFI_STATE_DISABLED → 广播 0xE1 引导用户开关 Wi-Fi");
+                    FloatService.plog("⚠ 车机 Wi-Fi 模组离线，请在车机下拉栏关闭再打开 Wi-Fi");
+                    credsJson = null;
+                    p2pStarted = false;
+                    isCreatingGroup = false;
+                    if (bleServer != null) {
+                        bleServer.setAdvState(Protocol.BLE_ADV_STATE_WIFI_DISABLED);
+                    }
+                }
+            }
+        };
+        registerReceiver(wifiStateReceiver,
+                new android.content.IntentFilter(android.net.wifi.WifiManager.WIFI_STATE_CHANGED_ACTION));
+    }
+
+    /** 运行实例（CMD:jump= 静态入口用；沿用 setGoWatchdogSuspended 静态模式） */
+    private static volatile CarLinkService instance;
+
+    /**
+     * 【doc/56 专家核准指令 1】CMD:jump= 静态入口：服务未运行时仅持久化（下次启动生效）
+     */
+    static void setJumpDisabledPersistent(Context ctx, boolean disabled) {
+        CarLinkService s = instance;
+        if (s != null) {
+            s.setJumpDisabled(disabled);
+        } else {
+            ctx.getSharedPreferences("carlink", Context.MODE_PRIVATE)
+                    .edit().putBoolean("jumpDisabled", disabled).apply();
+            Diag.bp("CAR.JUMP.开关", "服务未运行 → 仅持久化 jumpDisabled=" + disabled
+                    + "（下次启动生效）");
+        }
+    }
+
+    /**
+     * 【doc/56 专家核准指令 1】跳板灰度开关（CMD:jump=off|on 调试通道）：
+     * off=关跳板走纯直连（默认）；on=恢复跳板救援链（秒级回滚）。持久化到 prefs。
+     */
+    void setJumpDisabled(boolean disabled) {
+        jumpDisabled = disabled;
+        getSharedPreferences("carlink", MODE_PRIVATE)
+                .edit().putBoolean("jumpDisabled", disabled).apply();
+        Diag.bp("CAR.JUMP.开关", "jumpDisabled=" + disabled + "（prefs 持久化）");
+        if (disabled && hotspotJumpActive) {
+            main.post(this::closeJumpHotspotAndGo); // 中途关闭 → 关热点恢复 GO
+        }
+        if (bleServer != null) {
+            bleServer.setAdvState(isCarWifiReady()
+                    ? Protocol.BLE_ADV_STATE_CREATING : Protocol.BLE_ADV_STATE_WIFI_DISABLED);
+        }
+    }
+
     /** 权限/定位门禁（doc/15 §3：缺一引导，不静默失败） */
     private void runGates() {
         Diag.event("carlink", "runGates() 权限/定位门禁检查");
@@ -334,15 +475,33 @@ public class CarLinkService extends Service {
         } else {
             FloatService.plog("门禁 ✓ 定位服务开启 + 权限就绪");
         }
+        if (!isCarWifiReady()) {
+            FloatService.plog("门禁 ⚠ 车机 Wi-Fi 底层未就绪（假开启态）——已广播 0xE1 引导开关 Wi-Fi");
+        }
     }
 
     /** 步骤 2：GO 建群（频率阶梯 + 固定凭证 + 持久化复用）→ 就绪即启动 BLE 广播下发四元组 */
     private void startGo() {
         Diag.event("carlink", "startGo() p2pStarted=" + p2pStarted);
+        // 【doc/54 P-D 前置硬门禁】Wi-Fi 底层未就绪（假开启/离线）严禁执行建群阶梯——
+        // 原缺陷：wifi_on=0 时 5 步阶梯全部"受理但 passphrase 永不出现"（startScan 空操作，
+        // 国家码未激活），白耗 2 分钟后永久躺平（doc/54 破案结论）
+        if (!isCarWifiReady()) {
+            Diag.bp("C-GO.门禁拦截", "isWifiEnabled=false（假开启/离线）→ 中止建群，广播 0xE1");
+            FloatService.plog("⚠ 车机 Wi-Fi 模组未唤醒，请在车机下拉栏关闭再打开 Wi-Fi");
+            credsJson = null;
+            p2pStarted = false;
+            isCreatingGroup = false;
+            if (bleServer != null) {
+                bleServer.setAdvState(Protocol.BLE_ADV_STATE_WIFI_DISABLED);
+            }
+            return;
+        }
         if (p2pStarted) {
             return;
         }
         p2pStarted = true;
+        isCreatingGroup = true;
         lastStartGoTs = System.currentTimeMillis(); // P12：watchdog 判死宽限锚点
         registerThisDeviceMacReceiver(); // 【E1】本机真实 P2P MAC（requestGroupInfo 的 owner 已被 Android 11 掩码为 02:00...）
         owner = new P2pGroupOwner(this);
@@ -380,15 +539,18 @@ public class CarLinkService extends Service {
                             }
                         }, delay);
                     } else {
-                        Diag.event("carlink", "goIp 重查 5 次耗尽 → 交 watchdog 重建");
+                        Diag.event("carlink", "goIp 重查 5 次耗尽 → 交 watchdog 30s 慢速重试");
                         goIpRetry = 0;
+                        isCreatingGroup = false;
                         p2pStarted = false;
                         credsJson = null;
-                        startGo();
+                        // 【doc/54 P-B】不再立即 startGo()——原实现耗尽后立即重建会形成紧密循环，
+                        // 交 goWatchdog 30s 慢速自愈接管
                     }
                     return;
                 }
                 goIpRetry = 0;
+                isCreatingGroup = false; // 群就绪：退出阶梯在跑态，watchdog 巡检自此生效
                 try {
                     // 【E1】ownerMac = 本机真实 P2P MAC——来源优先级：
                     // ① THIS_DEVICE_CHANGED（专家 R1 指定；实测本 ROM 广播早于注册/可能掩码）
@@ -416,47 +578,29 @@ public class CarLinkService extends Service {
                     credsJson = null;
                     FloatService.plog("四元组 JSON 构造失败: " + e);
                 }
-                if (bleServer == null) {
-                    bleServer = new CarBleServer(CarLinkService.this,
-                            () -> credsJson); // GO 未就绪由 credsJson=null 表达
-                    // 手机→车机指令通道（热点跳板）：无 WRITE_SECURE 的手机经热点开启无线调试
-                    // 兼容裸串与 JSON 两种格式（默认 MTU 23 下 {"cmd":"hotspot_open"} 22 字节超限，
-                    // 手机侧改发裸串 hotspot_open/hotspot_close/hotspot_ready，12-13 字节）
-                    bleServer.setCommandHandler(cmd -> {
-                        String c = cmd == null ? "" : cmd.trim();
-                        if (c.startsWith("{")) {
-                            try {
-                                c = new org.json.JSONObject(c).optString("cmd");
-                            } catch (Exception ignored) {
-                                c = "";
-                            }
-                        }
-                        if ("hotspot_open".equals(c) || "hotspot_open:prov".equals(c)) {
-                            Diag.bp("CAR.JUMP.gatt收到", c + "（GATT CTRL）→ openJumpHotspot（幂等+顺延计时）");
-                            Diag.bp("A-4/CAR.收到开热点", "hotspot_open → 拆 GO 开 LOH（窗口 300s）");
-                            main.post(CarLinkService.this::openJumpHotspot);
-                        } else if ("hotspot_close".equals(c) || "hotspot_ready".equals(c)
-                                || "hotspot_done".equals(c)) {
-                            // hotspot_ready = 手机 5555 已固化（用户协议终态），语义同关闭恢复；
-                            // P11（2026-12-06）：兼容 hotspot_done——手机端历史指令名，
-                            // 未匹配时被静默忽略 → 热点悬空 300s（14:56-14:59 实测）
-                            main.post(CarLinkService.this::closeJumpHotspotAndGo);
-                        }
-                    });
+                // 【doc/55 C2 解耦】bleServer 已在 onCreate 前置常驻（initBleServerEarly），
+                // 此处仅刷新广播载荷为 GO 就绪——绝不重建 GATT（手机端句柄保持有效，
+                // 原"5 分钟 stop()/start() 周期重建 → Invalid Handle"根因随之消除）
+                if (bleServer != null) {
+                    bleServer.setAdvState(Protocol.BLE_ADV_STATE_GO_READY);
                 }
-                bleServer.start();
             }
 
             @Override
             public void onFailure(String msg) {
                 FloatService.plog("GO 失败: " + msg);
+                Diag.bp("C-GO.失败", msg + "（等待 watchdog 30s 慢速重试）");
+                isCreatingGroup = false;
                 p2pStarted = false;
+                credsJson = null;
                 if (bleServer != null) {
-                    bleServer.stop(); // 建群失效：停止广播（手机端 5s 超时提示链路）
+                    // 广播常驻不停止——按 Wi-Fi 状态刷新载荷（doc/55 C2 解耦）
+                    bleServer.setAdvState(isCarWifiReady()
+                            ? Protocol.BLE_ADV_STATE_CREATING : Protocol.BLE_ADV_STATE_WIFI_DISABLED);
                 }
-                // 专家兜底方案（2026-12-03 第三轮）：建群失败 → LocalOnlyHotspot 预热射频
-                // 1.5s → 关热点 → 重试建群（驱动已激活）。仅自动触发一次，防递归。
-                if (!radioWarmAttempted) {
+                // 预热兜底仅灰度回滚模式保留（doc/54 实证：wifi 栈关闭时预热救不了
+                // createGroup；纯直连模式交 goWatchdog 30s 慢速重试 + 0xE1 门禁）
+                if (!jumpDisabled && !radioWarmAttempted) {
                     radioWarmAttempted = true;
                     warmRadioThenRestart();
                 }
@@ -493,6 +637,10 @@ public class CarLinkService extends Service {
      * → 60s 内自动关闭并恢复 GO 建群（收到 hotspot_close 指令则立即）。
      */
     private void openJumpHotspot() {
+        if (jumpDisabled) {
+            Diag.bp("CAR.JUMP.拦截", "jumpDisabled=true → 忽略跳板请求（纯直连模式）");
+            return;
+        }
         Diag.event("hotspot", "openJumpHotspot() active=" + hotspotJumpActive);
         lastHotspotOpenTs = System.currentTimeMillis(); // P14b 重试窗口锚点
         // P14（2026-12-06 17:14 实测）：热点已在运行时收到重复 hotspot_open——原逻辑
@@ -588,8 +736,8 @@ public class CarLinkService extends Service {
         hotspotBootstrapper.stopBootstrapHotspot();
         credsJson = null;
         if (bleServer != null) {
-            bleServer.stop();
-            bleServer.start(); // 恢复正式凭证广播
+            // 【doc/55 C3】GATT 常驻不重建——仅刷回建群中广播（credsJson=null → 0x00 载荷）
+            bleServer.setAdvState(Protocol.BLE_ADV_STATE_CREATING);
         }
         Diag.event("hotspot", "跳板热点关闭 → 恢复 GO 建群");
         FloatService.plog("热点跳板结束 → 恢复 GO 建群");
@@ -649,6 +797,13 @@ public class CarLinkService extends Service {
 
     @Override
     public void onDestroy() {
+        if (wifiStateReceiver != null) {
+            try {
+                unregisterReceiver(wifiStateReceiver);
+            } catch (Exception ignored) {
+            }
+            wifiStateReceiver = null;
+        }
         stopJumpCmdScan();
         // 热点 reservation 泄漏防护（01:1x 实测）：跳板热点开着时 force-stop/重建，
         // reservation 若不显式释放 → SoftAp 残留 → GO 接口（p2p0）IP 分配失败
@@ -660,6 +815,7 @@ public class CarLinkService extends Service {
             owner.removeGroupSync();
         }
         main.removeCallbacksAndMessages(null);
+        instance = null;
         super.onDestroy();
     }
 }

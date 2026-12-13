@@ -16,6 +16,8 @@ import android.bluetooth.le.AdvertiseSettings;
 import android.content.Context;
 import android.os.ParcelUuid;
 
+import com.hchenpan.carplay.common.Protocol;
+
 import java.util.Arrays;
 import java.util.UUID;
 
@@ -67,11 +69,54 @@ public final class CarBleServer {
             android.os.Looper.getMainLooper());
     private BluetoothGattServer gattServer;
     private AdvertiseCallback advCallback;
+    /** 广播状态字节（doc/56 §四.2）：CREATING/GO_READY/HOT_READY/WIFI_DISABLED，
+     *  setAdvState 仅刷广播载荷——gattServer 终身一次构建，杜绝 Invalid Handle */
+    private volatile byte currentAdvState = Protocol.BLE_ADV_STATE_CREATING;
 
     public CarBleServer(Context context, CredsProvider provider) {
         this.context = context;
         this.provider = provider;
         this.bm = (BluetoothManager) context.getSystemService(Context.BLUETOOTH_SERVICE);
+    }
+
+    /**
+     * 【doc/55 C2 修复】更新广播状态并原地刷新载荷（GO 状态变化时调用）。
+     * 只 stop/start Advertising，绝不销毁 gattServer——手机端 GATT 句柄保持有效。
+     */
+    public void setAdvState(byte state) {
+        this.currentAdvState = state;
+        refreshAdvertising();
+    }
+
+    /** 无销毁刷新广播包（防句柄失效；GATT 未就绪时兜底走 start()） */
+    public void refreshAdvertising() {
+        BluetoothAdapter adapter = bm != null ? bm.getAdapter() : null;
+        if (adapter == null || !adapter.isEnabled()) {
+            return;
+        }
+        stopAdvertisingOnly();
+        if (gattServer != null) {
+            startAdvertising(adapter);
+        } else {
+            start();
+        }
+    }
+
+    /** 仅停广播（保留 GATT Server） */
+    private void stopAdvertisingOnly() {
+        if (advCallback != null) {
+            try {
+                BluetoothAdapter adapter = bm.getAdapter();
+                if (adapter != null) {
+                    android.bluetooth.le.BluetoothLeAdvertiser adv = adapter.getBluetoothLeAdvertiser();
+                    if (adv != null) {
+                        adv.stopAdvertising(advCallback);
+                    }
+                }
+            } catch (Exception ignored) {
+            }
+            advCallback = null;
+        }
     }
 
     /** GO 就绪后调用：启动常驻广播 + GATT（重复调用安全，先 stop） */
@@ -241,56 +286,65 @@ public final class CarBleServer {
         AdvertiseData scanResp;
         try {
             org.json.JSONObject o = new org.json.JSONObject(json == null ? "{}" : json);
-            if (!o.has("ssid")) {
-                // GO 未就绪：退化为无凭证广播，手机端走 GATT 或等下轮
-                // 主包不带 ServiceUuid（2026-12-04）：18B uuid 段 + mfg 段 + 系统 flags 3B
-                // 曾把 legacy 广播顶过 31B 硬限 → startAdvertising 静默失败。mfg 0x0059 即识别符
+            if (currentAdvState == Protocol.BLE_ADV_STATE_WIFI_DISABLED) {
+                // 0xE1：车机 Wi-Fi 底层离线（假开启）——手机端提示用户开关一次车机 Wi-Fi
                 primary = new AdvertiseData.Builder()
-                        .addManufacturerData(MANUFACTURER_ID, new byte[0])
+                        .addManufacturerData(MANUFACTURER_ID,
+                                new byte[]{Protocol.BLE_ADV_STATE_WIFI_DISABLED})
                         .setIncludeDeviceName(false).build();
                 scanResp = new AdvertiseData.Builder()
                         .addManufacturerData(0x005A, new byte[0])
                         .setIncludeDeviceName(false).build();
-                FloatService.plog("BLE 广播: 凭证未就绪，广播不带四元组");
+                FloatService.plog("BLE 广播: 状态=0xE1（车机 Wi-Fi 模组离线）");
             } else if (o.optBoolean("hotMode")) {
-                // 热点跳板广播（2026-12-04 用户协议）：主包 flag=1 + 响应段直携热点凭证。
-                // 手机收到即连热点开启无线调试（GATT notify/read 在 MTK 上不可靠，广播直携
-                // 是唯一实测稳定的下行通道）。flag: 0=GO 凭证, 1=热点凭证。
+                // 0x02：跳板热点就绪（仅 jumpDisabled=false 灰度回滚，专家核准指令 1）——
+                // 广播直携 + GATT read 双通道下发凭证，规避 MTK EATT bearer MTU 缺陷史。
+                // 主包不带 ServiceUuid（2026-12-04）：18B uuid 段会把 legacy 广播顶过 31B 硬限
                 byte[] ssid = o.getString("ssid").getBytes(java.nio.charset.StandardCharsets.UTF_8);
                 byte[] pwd = o.getString("pwd").getBytes(java.nio.charset.StandardCharsets.UTF_8);
                 primary = new AdvertiseData.Builder()
                         .addManufacturerData(MANUFACTURER_ID,
-                                new byte[]{0x01, 0, 0, 0, 0, 0, 0})
+                                new byte[]{Protocol.BLE_ADV_STATE_HOT_READY})
                         .setIncludeDeviceName(false).build();
                 scanResp = new AdvertiseData.Builder()
                         .addManufacturerData(0x005A,
                                 concat(concat(new byte[]{(byte) ssid.length}, ssid),
                                         concat(new byte[]{(byte) pwd.length}, pwd)))
                         .setIncludeDeviceName(false).build();
-                FloatService.plog("BLE 广播: 跳板热点凭证直携 ssid=" + o.getString("ssid"));
+                FloatService.plog("BLE 广播: 状态=0x02（跳板热点就绪 ssid=" + o.getString("ssid") + "）");
+            } else if (!o.has("ssid") || !o.has("goIp")) {
+                // 0x00：GO 建群中/未就绪（勿扰——手机端静默等待，严禁盲发请求）
+                primary = new AdvertiseData.Builder()
+                        .addManufacturerData(MANUFACTURER_ID,
+                                new byte[]{Protocol.BLE_ADV_STATE_CREATING})
+                        .setIncludeDeviceName(false).build();
+                scanResp = new AdvertiseData.Builder()
+                        .addManufacturerData(0x005A, new byte[0])
+                        .setIncludeDeviceName(false).build();
+                FloatService.plog("BLE 广播: 状态=0x00（GO 建群中/未就绪）");
             } else {
-                // 【2026-12-07 回滚】凭证直携保持原验证路径（GATT 0002 JSON > MTU23 截断、
-                // notify 死路——GATT 通道载不动 140B JSON）。GO 误连打印机由手机侧
-                // 「群成形后 SSID 校验 + 黑名单轮转」根治（NativeP2pConnector.pollGroupFormed）。
+                // 0x01：GO 就绪——主包 [0x01][goIp 4B][port 2B]，响应段直携 SSID/PWD。
+                // GO 误连打印机由手机侧「群成形后 SSID 校验 + 黑名单轮转」根治
                 byte[] goIp = inet4(o.getString("goIp"));
                 byte[] port = shortBytes(o.getInt("dataPort"));
                 byte[] ssid = o.getString("ssid").getBytes(java.nio.charset.StandardCharsets.UTF_8);
                 byte[] pwd = o.getString("pwd").getBytes(java.nio.charset.StandardCharsets.UTF_8);
                 primary = new AdvertiseData.Builder()
                         .addManufacturerData(MANUFACTURER_ID,
-                                concat(new byte[]{0x00}, concat(goIp, port)))
+                                concat(new byte[]{Protocol.BLE_ADV_STATE_GO_READY}, concat(goIp, port)))
                         .setIncludeDeviceName(false).build();
                 scanResp = new AdvertiseData.Builder()
                         .addManufacturerData(0x005A,
                                 concat(concat(new byte[]{(byte) ssid.length}, ssid),
                                         concat(new byte[]{(byte) pwd.length}, pwd)))
                         .setIncludeDeviceName(false).build();
+                FloatService.plog("BLE 广播: 状态=0x01（GO 就绪 ssid=" + o.getString("ssid") + "）");
             }
         } catch (Exception e) {
-            FloatService.plog("BLE 广播: 凭证解析失败 " + e + "，退化为无凭证广播");
+            FloatService.plog("BLE 广播: 凭证解析失败 " + e + "，退化为 0x00 建群中广播");
             primary = new AdvertiseData.Builder()
-                    .addServiceUuid(new ParcelUuid(SVC))
-                    .addManufacturerData(MANUFACTURER_ID, new byte[0])
+                    .addManufacturerData(MANUFACTURER_ID,
+                            new byte[]{Protocol.BLE_ADV_STATE_CREATING})
                     .setIncludeDeviceName(false).build();
             scanResp = new AdvertiseData.Builder()
                     .addManufacturerData(0x005A, new byte[0])
