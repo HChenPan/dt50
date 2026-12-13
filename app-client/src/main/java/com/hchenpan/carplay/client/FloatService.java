@@ -97,9 +97,12 @@ public class FloatService extends Service {
     private volatile boolean panelDetached; // 全屏模式：面板窗口已真移除（多屏防泄漏，2026-12-11 用户裁定）
     private int tabWpx, tabHpx; // 把手实际像素尺寸（按屏高比例，G636 160dpi 1:1dp 教训）
     private long lastPanelLayoutMs; // 【4B-3 卡顿修复】拖动/缩放窗口重排节流（拖动 30ms、缩放 40ms，UP 终提交）
+    private float tabDownX;    // 把手手势：按下横坐标
     private float tabDownY;    // 把手手势：按下纵坐标
+    private int tabStartX;     // 把手手势：起始窗口 x
     private int tabStartY;     // 把手手势：起始窗口 y
     private boolean tabMoved;  // 把手手势：拖动/轻点判定（16px 阈值）
+    private int tabSide = SIDE_RIGHT; // 把手贴边侧（独立持久化；面板展开跟随）
     private int dockSide = SIDE_RIGHT;
     /** dock 时暂停了推流（0xF4）标记：仅"贴边且无全屏活动"时为 true */
     private boolean videoPausedByDock;
@@ -632,8 +635,8 @@ public class FloatService extends Service {
 
         floatingStatus = new TextView(this);
         floatingStatus.setTextColor(Color.rgb(0, 200, 0));
-        floatingStatus.setTextSize(18f);
-        floatingStatus.setMinHeight((int) (44 * getResources().getDisplayMetrics().density));
+        floatingStatus.setTextSize(22f);
+        floatingStatus.setMinHeight((int) (56 * getResources().getDisplayMetrics().density));
         floatingStatus.setPadding(8, 4, 8, 4);
         floatingPanel.addView(floatingStatus, new LinearLayout.LayoutParams(
                 LinearLayout.LayoutParams.MATCH_PARENT, LinearLayout.LayoutParams.WRAP_CONTENT));
@@ -660,16 +663,18 @@ public class FloatService extends Service {
     private void buildTabWindow() {
         int density = (int) getResources().getDisplayMetrics().density;
         int screenH = getResources().getDisplayMetrics().heightPixels;
-        tabWpx = Math.max((int) (screenH * 0.024f), TAB_W_DP * density);  // ≈屏高 2.4%（G636 1920→46px）
+        tabWpx = Math.max((int) (screenH * 0.045f), TAB_W_DP * density);  // ≈屏高 4.5%（G636 1920→86px，用户裁定加宽防误捕获）
         tabHpx = Math.max((int) (screenH * 0.15f), TAB_H_DP * density);   // ≈屏高 15%（G636→288px）
         tabView = new View(this);
         tabView.setBackground(tabBg(0xCC2E7D32));
-        // 【4B-3 交互】统一手势：轻点 = 显隐切换；纵向拖动 = 把手换位（prefs 持久化）。
-        // 消费事件（返回 true）——OnClickListener 弃用（click 与 drag 在此合并判定）
+        // 【4B-3 交互二轮】统一手势：轻点 = 显隐切换；自由拖动（XY 跟手）= 换位，
+        // 松手按中心点自动贴左右缘（side+tabY 双持久化）。消费事件（返回 true）。
         tabView.setOnTouchListener((v, e) -> {
             switch (e.getActionMasked()) {
                 case MotionEvent.ACTION_DOWN:
+                    tabDownX = e.getRawX();
                     tabDownY = e.getRawY();
+                    tabStartX = tabParams.x;
                     tabStartY = tabParams.y;
                     tabMoved = false;
                     tabView.animate().alpha(1f).setDuration(150).start();
@@ -677,12 +682,14 @@ public class FloatService extends Service {
                     mainHandler.postDelayed(tabDimRunnable, TAB_DIM_DELAY_MS);
                     return true;
                 case MotionEvent.ACTION_MOVE: {
+                    float dx = e.getRawX() - tabDownX;
                     float dy = e.getRawY() - tabDownY;
-                    if (!tabMoved && Math.abs(dy) < 16) {
+                    if (!tabMoved && Math.abs(dx) < 16 && Math.abs(dy) < 16) {
                         return true; // 轻点判定窗（16px 内不算拖动）
                     }
                     tabMoved = true;
                     int sh = getResources().getDisplayMetrics().heightPixels;
+                    tabParams.x = clampInt(tabStartX + (int) dx, 0, screenW - tabWpx);
                     tabParams.y = clampInt(tabStartY + (int) dy, 96, sh - tabHpx - 140);
                     try {
                         wm.updateViewLayout(tabView, tabParams);
@@ -693,7 +700,15 @@ public class FloatService extends Service {
                 case MotionEvent.ACTION_UP:
                     mainHandler.postDelayed(tabDimRunnable, TAB_DIM_DELAY_MS);
                     if (tabMoved) {
-                        prefs.edit().putInt("tabY", tabParams.y).apply(); // 位置持久化
+                        // 边缘吸附：中心点在左半屏 → 贴左缘，否则贴右缘（side+tabY 持久化）
+                        tabSide = (tabParams.x + tabWpx / 2 < screenW / 2) ? SIDE_LEFT : SIDE_RIGHT;
+                        dockSide = tabSide; // 面板展开/收起跟随把手侧
+                        tabParams.x = (tabSide == SIDE_LEFT) ? 0 : screenW - tabWpx;
+                        prefs.edit().putInt("tabSide", tabSide).putInt("tabY", tabParams.y).apply();
+                        try {
+                            wm.updateViewLayout(tabView, tabParams);
+                        } catch (Exception ignored) {
+                        }
                     } else {
                         togglePanelVisibility(); // 轻点 = 显隐切换
                     }
@@ -1101,9 +1116,10 @@ public class FloatService extends Service {
         if (tabView == null) {
             return;
         }
-        tabParams.x = (side == SIDE_LEFT) ? 0 : screenW - tabParams.width;
-        // 【4B-3 交互】拖动换位持久化：prefs tabY 优先（缺省居中）
+        // 【4B-3 交互】把手贴边侧/纵位持久化：prefs 优先（缺省=参数侧+居中）
+        int savedSide = prefs.getInt("tabSide", side);
         int savedTabY = prefs.getInt("tabY", Integer.MIN_VALUE);
+        tabParams.x = (savedSide == SIDE_LEFT) ? 0 : screenW - tabParams.width;
         tabParams.y = (savedTabY != Integer.MIN_VALUE)
                 ? clampInt(savedTabY, 96, getResources().getDisplayMetrics().heightPixels - tabParams.height - 140)
                 : (getResources().getDisplayMetrics().heightPixels - tabParams.height) / 2;
