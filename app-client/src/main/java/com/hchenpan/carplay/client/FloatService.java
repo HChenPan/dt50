@@ -896,22 +896,49 @@ public class FloatService extends Service {
         if (panelState == STATE_ANIMATING) {
             return; // 动画中防抖
         }
-        if (panelState == STATE_EXPANDED) {
+        // 【卡死根治 2026-12-14】以窗口真值（parent!=null）+ 状态双条件判"可见"：
+        // 原实现只信 panelState，漂移态（EXPANDED+窗口已移除，异常吞掉所致）会让
+        // 显示分支永不执行——每次点击都走隐藏空操作，悬浮窗永远切不出来（实测）
+        boolean attached = floatingPanel != null && floatingPanel.getParent() != null;
+        boolean visible = attached && panelState == STATE_EXPANDED;
+        if (visible) {
             detachPanelForFullscreen(); // 真移除隐藏（多屏防泄漏）
             ensureTabOnTop(); // 【自愈护栏】面板移除后重挂把手保 z 序/输入路由（ECARX 实测点击失效对策）
             Diag.bp("H-CAM.拖手切换", "悬浮窗 → 隐藏");
         } else {
-            attachPanelIfRemoved();
-            panelState = STATE_EXPANDED;
-            resumeVideoIfPaused();
-            // 【4B-3 修复】展开位强制贴边 + 让开把手条（几何隔离：面板永不覆盖把手→点击必达）
-            floatingParams.x = (dockSide == SIDE_LEFT)
-                    ? tabWpx
-                    : Math.max(screenW - floatingParams.width - tabWpx, tabWpx);
-            clearPanelTouchThrough(); // 【穿透 bug 根治】dock 置位的穿透标志必须在此清除
-            try {
-                wm.updateViewLayout(floatingPanel, floatingParams);
-            } catch (Exception ignored) {
+            if (attached) {
+                // 窗口在但非展开态（DOCKED 贴边/NONE/漂移）：原位展开
+                panelState = STATE_EXPANDED;
+                resumeVideoIfPaused();
+                floatingParams.x = (dockSide == SIDE_LEFT)
+                        ? tabWpx
+                        : Math.max(screenW - floatingParams.width - tabWpx, tabWpx);
+                clearPanelTouchThrough();
+                try {
+                    wm.updateViewLayout(floatingPanel, floatingParams);
+                } catch (Exception e) {
+                    Diag.bp("H-CAM.拖手切换", "updateViewLayout 失败: " + e);
+                }
+            } else {
+                // 窗口已移除（panelDetached 或漂移）：重挂载
+                attachPanelIfRemoved();
+                if (floatingPanel == null || floatingPanel.getParent() == null) {
+                    // 重挂载失败：保持可重试状态（绝不置 EXPANDED——否则回到卡死态）
+                    panelState = STATE_DOCKED;
+                    Diag.bp("H-CAM.拖手切换", "显示失败：面板重挂载未成功（下次点击重试）");
+                    return;
+                }
+                panelState = STATE_EXPANDED;
+                resumeVideoIfPaused();
+                floatingParams.x = (dockSide == SIDE_LEFT)
+                        ? tabWpx
+                        : Math.max(screenW - floatingParams.width - tabWpx, tabWpx);
+                clearPanelTouchThrough();
+                try {
+                    wm.updateViewLayout(floatingPanel, floatingParams);
+                } catch (Exception e) {
+                    Diag.bp("H-CAM.拖手切换", "updateViewLayout 失败: " + e);
+                }
             }
             ensureTabOnTop();
             Diag.bp("H-CAM.拖手切换", "悬浮窗 → 显示（贴边展开位，让开把手）");
@@ -936,12 +963,17 @@ public class FloatService extends Service {
      * （2026-12-11 用户实证）。真移除后把手由全屏 Activity 内边缘条承担。
      */
     private void detachPanelForFullscreen() {
-        if (panelDetached || floatingPanel == null || floatingPanel.getParent() == null) {
+        if (floatingPanel == null) {
             return;
         }
-        try {
-            wm.removeView(floatingPanel);
-        } catch (Exception ignored) {
+        // 【卡死根治】不做 panelDetached 短路——以 parent 真值强制对齐（标志漂移时
+        // 窗口仍在屏上就必须真移除），removeView 异常落盘
+        if (floatingPanel.getParent() != null) {
+            try {
+                wm.removeView(floatingPanel);
+            } catch (Exception e) {
+                Diag.bp("H-CAM.面板移除失败", "removeView 异常: " + e);
+            }
         }
         panelDetached = true;
         panelState = STATE_DOCKED; // 语义 = 面板不可见
@@ -951,21 +983,28 @@ public class FloatService extends Service {
         Diag.bp("H-CAM.面板移除", "全屏模式 → 面板窗口真移除（多屏防泄漏），全局把手常驻");
     }
 
-    /** 悬浮窗模式回归：面板窗口重新挂载（surfaceCreated 自动回落渲染面）。 */
+    /** 悬浮窗模式回归：面板窗口重新挂载（surfaceCreated 自动回落渲染面）。
+     *  【卡死根治】以 parent 真值为准（panelDetached 标志可能漂移）——窗口不在就挂，
+     *  挂载异常落盘不再静默吞（本次卡死的 addView 异常此前零痕迹）。 */
     private void attachPanelIfRemoved() {
-        if (panelDetached && floatingPanel != null) {
+        if (floatingPanel == null) {
+            return;
+        }
+        if (floatingPanel.getParent() == null) {
             try {
                 clearPanelTouchThrough(); // 残留穿透标志随挂载清除（可见即可触控）
                 wm.addView(floatingPanel, floatingParams);
-                panelDetached = false;
-                panelState = STATE_DOCKED;
-                // 【4B-2 交互】面板重挂载晚于把手 add → 同层 overlay 按添加序定 z，面板会压住
-                // 把手 → 重挂把手恢复置顶（全局唯一把手任何模式可见，用户实测裁定）
-                ensureTabOnTop();
-                Diag.bp("H-CAM.面板回归", "悬浮窗模式 → 面板窗口重新挂载");
-            } catch (Exception ignored) {
+            } catch (Exception e) {
+                Diag.bp("H-CAM.面板回归失败", "addView 异常: " + e);
+                return; // 挂载失败：panelDetached 保持 true（真实状态），调用方可重试
             }
         }
+        panelDetached = false; // 窗口在（或本次挂载成功）→ 标志对齐真值
+        panelState = STATE_DOCKED;
+        // 【4B-2 交互】面板重挂载晚于把手 add → 同层 overlay 按添加序定 z，面板会压住
+        // 把手 → 重挂把手恢复置顶（全局唯一把手任何模式可见，用户实测裁定）
+        ensureTabOnTop();
+        Diag.bp("H-CAM.面板回归", "悬浮窗模式 → 面板窗口重新挂载");
     }
 
     /** 把手 z 序置顶（WM 同层窗口无 raise API → 移除重挂）。 */
