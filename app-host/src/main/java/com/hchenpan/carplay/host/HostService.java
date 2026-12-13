@@ -517,6 +517,23 @@ public class HostService extends Service {
     }
 
     /**
+     * 【专家收尾建议 1】动态广播注销兜底：常规生命周期"显式停止走 stop()"不经过 onDestroy，
+     * 但系统回收（START_STICKY 重建前的销毁）会走——不注销 jumpToggleReceiver 会报
+     * IntentReceiverLeaked 警告。对齐 CarLinkService.onDestroy 的 wifiStateReceiver 写法。
+     */
+    @Override
+    public void onDestroy() {
+        if (jumpToggleReceiver != null) {
+            try {
+                unregisterReceiver(jumpToggleReceiver);
+            } catch (Exception ignored) {
+            }
+            jumpToggleReceiver = null;
+        }
+        super.onDestroy();
+    }
+
+    /**
      * 【doc/29 步骤1 2026-12-09】app 域点亮无线调试（WRITE_SECURE putInt，不依赖 shell/PC）。
      * 前置：wifi 已稳定连接（GO 内网）。输出全程蓝图埋点，供单步验证。
      */
@@ -2199,8 +2216,17 @@ public class HostService extends Service {
                         + " → jumpDisabled=" + disable + "（prefs 持久化，下轮 FSM 分支生效）");
             }
         };
-        registerReceiver(jumpToggleReceiver, new android.content.IntentFilter(
-                "com.hchenpan.carplay.host.TOGGLE_JUMP"));
+        android.content.IntentFilter toggleFilter =
+                new android.content.IntentFilter("com.hchenpan.carplay.host.TOGGLE_JUMP");
+        if (android.os.Build.VERSION.SDK_INT >= 33) {
+            // targetSdk 37：Android 14+ 设备上非受保护广播必须显式声明导出性，
+            // 否则 registerReceiver 直接 SecurityException（小米17 必炸，DT50 Android 11 不触发）
+            // RECEIVER_EXPORTED = 允许 adb shell am broadcast 到达（灰度调试通道语义）
+            getApplicationContext().registerReceiver(jumpToggleReceiver, toggleFilter,
+                    Context.RECEIVER_EXPORTED);
+        } else {
+            registerReceiver(jumpToggleReceiver, toggleFilter);
+        }
     }
 
     /** 【doc/55 H7/0xE1】车机 Wi-Fi 离线用户提示（与 notifyPairingNeeded 同构） */

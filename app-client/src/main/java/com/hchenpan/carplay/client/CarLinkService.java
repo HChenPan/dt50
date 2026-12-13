@@ -478,6 +478,21 @@ public class CarLinkService extends Service {
         if (!isCarWifiReady()) {
             FloatService.plog("门禁 ⚠ 车机 Wi-Fi 底层未就绪（假开启态）——已广播 0xE1 引导开关 Wi-Fi");
         }
+        // 【专家收尾建议 2】蓝牙门禁提示：BT 关闭时 0xE1/0x01 广播均无法发出（发现通道
+        // 整体失效），车主无感知——此处打日志兜底（doc/56 探测项 #4 的最小闭环）
+        try {
+            android.bluetooth.BluetoothManager btm =
+                    (android.bluetooth.BluetoothManager) getSystemService(Context.BLUETOOTH_SERVICE);
+            android.bluetooth.BluetoothAdapter bt = btm != null ? btm.getAdapter() : null;
+            if (bt == null || !bt.isEnabled()) {
+                Diag.bp("C-BLE.门禁告警", "蓝牙关闭 → BLE 广播/0xE1 不可达（发现通道失效），请开启车机蓝牙");
+                FloatService.plog("门禁 ⚠ 车机蓝牙未开启——手机端无法发现本车，请开启车机蓝牙");
+            }
+        } catch (Throwable t) {
+            // API 31+ 无 BLUETOOTH_CONNECT 时 isEnabled() 会抛 SecurityException——
+            // 门禁检查失败不阻塞建群主流程（车机生产目标 Android 11 无此问题）
+            Diag.bp("C-BLE.门禁告警", "蓝牙状态检查异常（忽略）: " + t);
+        }
     }
 
     /** 步骤 2：GO 建群（频率阶梯 + 固定凭证 + 持久化复用）→ 就绪即启动 BLE 广播下发四元组 */
