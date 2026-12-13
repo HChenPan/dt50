@@ -456,9 +456,9 @@ public final class OpusAudioPlayer {
                 AudioFormat.CHANNEL_OUT_STEREO, AudioFormat.ENCODING_PCM_16BIT);
         int bufferSize = Math.max(minBufSize * BUFFER_MULTIPLIER, 4096);
         AudioAttributes attrs = new AudioAttributes.Builder()
-                // 4B 实车混音预置：伪装导航总线不抢焦点（doc/39 §1.2）
-                .setUsage(AudioAttributes.USAGE_ASSISTANCE_NAVIGATION_GUIDANCE)
-                .setContentType(AudioAttributes.CONTENT_TYPE_SPEECH)
+                // 【4B-3 路由修正 2026-12-11 用户裁定】USAGE_MEDIA → AAUTO_MEDIA → bus0_media_out（娱乐音箱立体声）；原 NAVIGATION_GUIDANCE → bus1_navigation_out（单声道导航总线=头枕音箱，G636 路由表实测）；焦点由 0xF1 流程显式管理
+                .setUsage(AudioAttributes.USAGE_MEDIA)
+                .setContentType(AudioAttributes.CONTENT_TYPE_MUSIC)
                 .build();
         AudioFormat audioFormat = new AudioFormat.Builder()
                 .setSampleRate(SAMPLE_RATE)
@@ -495,9 +495,9 @@ public final class OpusAudioPlayer {
                 AudioFormat.CHANNEL_OUT_STEREO, AudioFormat.ENCODING_PCM_16BIT);
         int bufferSize = Math.max(minBufSize * BUFFER_MULTIPLIER, 4096);
         AudioAttributes attrs = new AudioAttributes.Builder()
-                // 4B 实车混音预置：伪装导航总线不抢焦点（doc/39 §1.2）
-                .setUsage(AudioAttributes.USAGE_ASSISTANCE_NAVIGATION_GUIDANCE)
-                .setContentType(AudioAttributes.CONTENT_TYPE_SPEECH)
+                // 【4B-3 路由修正 2026-12-11 用户裁定】USAGE_MEDIA → AAUTO_MEDIA → bus0_media_out（娱乐音箱立体声）；原 NAVIGATION_GUIDANCE → bus1_navigation_out（单声道导航总线=头枕音箱，G636 路由表实测）；焦点由 0xF1 流程显式管理
+                .setUsage(AudioAttributes.USAGE_MEDIA)
+                .setContentType(AudioAttributes.CONTENT_TYPE_MUSIC)
                 .build();
         AudioFormat audioFormat = new AudioFormat.Builder()
                 .setSampleRate(SAMPLE_RATE)
