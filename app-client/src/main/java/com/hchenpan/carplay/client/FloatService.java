@@ -95,7 +95,11 @@ public class FloatService extends Service {
     // 保证；拖拽边角连续调整，prefs 持久化跨重启）+ 全局唯一把手（悬浮窗/全屏两模式常驻）
     private float panelWidthRatio = 0.6f; // 默认 0.6 = 历史行为
     private volatile boolean panelDetached; // 全屏模式：面板窗口已真移除（多屏防泄漏，2026-12-11 用户裁定）
+    private int tabWpx, tabHpx; // 把手实际像素尺寸（按屏高比例，G636 160dpi 1:1dp 教训）
     private long lastPanelLayoutMs; // 【4B-3 卡顿修复】拖动/缩放窗口重排节流（拖动 30ms、缩放 40ms，UP 终提交）
+    private float tabDownY;    // 把手手势：按下纵坐标
+    private int tabStartY;     // 把手手势：起始窗口 y
+    private boolean tabMoved;  // 把手手势：拖动/轻点判定（16px 阈值）
     private int dockSide = SIDE_RIGHT;
     /** dock 时暂停了推流（0xF4）标记：仅"贴边且无全屏活动"时为 true */
     private boolean videoPausedByDock;
@@ -652,23 +656,54 @@ public class FloatService extends Service {
         showTab(dockSide);
     }
 
-    /** 贴边把手窗（doc/03 Edge Tab）：24×96dp 圆角条；【4B-2 交互】常驻固定拖手，点击切换 悬浮窗↔全屏；颜色随连接状态，3s 无操作变暗 */
+    /** 贴边把手窗（doc/03 Edge Tab）：【4B-3】尺寸按屏幕比例（低密度大屏 1:1 dp 过小——G636 160dpi 实证）；常驻点击 显隐切换；颜色随连接状态，3s 无操作变暗 */
     private void buildTabWindow() {
         int density = (int) getResources().getDisplayMetrics().density;
+        int screenH = getResources().getDisplayMetrics().heightPixels;
+        tabWpx = Math.max((int) (screenH * 0.024f), TAB_W_DP * density);  // ≈屏高 2.4%（G636 1920→46px）
+        tabHpx = Math.max((int) (screenH * 0.15f), TAB_H_DP * density);   // ≈屏高 15%（G636→288px）
         tabView = new View(this);
         tabView.setBackground(tabBg(0xCC2E7D32));
-        tabView.setOnClickListener(v -> togglePanelVisibility());
+        // 【4B-3 交互】统一手势：轻点 = 显隐切换；纵向拖动 = 把手换位（prefs 持久化）。
+        // 消费事件（返回 true）——OnClickListener 弃用（click 与 drag 在此合并判定）
         tabView.setOnTouchListener((v, e) -> {
-            if (e.getActionMasked() == MotionEvent.ACTION_DOWN) {
-                // 触摸即恢复亮度并重置变暗计时（返回 false 不消费，CLICK 仍触发）
-                tabView.animate().alpha(1f).setDuration(150).start();
-                mainHandler.removeCallbacks(tabDimRunnable);
-                mainHandler.postDelayed(tabDimRunnable, TAB_DIM_DELAY_MS);
+            switch (e.getActionMasked()) {
+                case MotionEvent.ACTION_DOWN:
+                    tabDownY = e.getRawY();
+                    tabStartY = tabParams.y;
+                    tabMoved = false;
+                    tabView.animate().alpha(1f).setDuration(150).start();
+                    mainHandler.removeCallbacks(tabDimRunnable);
+                    mainHandler.postDelayed(tabDimRunnable, TAB_DIM_DELAY_MS);
+                    return true;
+                case MotionEvent.ACTION_MOVE: {
+                    float dy = e.getRawY() - tabDownY;
+                    if (!tabMoved && Math.abs(dy) < 16) {
+                        return true; // 轻点判定窗（16px 内不算拖动）
+                    }
+                    tabMoved = true;
+                    int sh = getResources().getDisplayMetrics().heightPixels;
+                    tabParams.y = clampInt(tabStartY + (int) dy, 96, sh - tabHpx - 140);
+                    try {
+                        wm.updateViewLayout(tabView, tabParams);
+                    } catch (Exception ignored) {
+                    }
+                    return true;
+                }
+                case MotionEvent.ACTION_UP:
+                    mainHandler.postDelayed(tabDimRunnable, TAB_DIM_DELAY_MS);
+                    if (tabMoved) {
+                        prefs.edit().putInt("tabY", tabParams.y).apply(); // 位置持久化
+                    } else {
+                        togglePanelVisibility(); // 轻点 = 显隐切换
+                    }
+                    return true;
+                default:
+                    return false;
             }
-            return false;
         });
         tabParams = new WindowManager.LayoutParams(
-                TAB_W_DP * density, TAB_H_DP * density,
+                tabWpx, tabHpx,
                 WindowManager.LayoutParams.TYPE_APPLICATION_OVERLAY,
                 WindowManager.LayoutParams.FLAG_NOT_FOCUSABLE,
                 PixelFormat.TRANSLUCENT);
@@ -842,21 +877,23 @@ public class FloatService extends Service {
             return; // 动画中防抖
         }
         if (panelState == STATE_EXPANDED) {
-            detachPanelForFullscreen(); // 真移除隐藏（多屏防泄漏）；把手常驻
+            detachPanelForFullscreen(); // 真移除隐藏（多屏防泄漏）
+            ensureTabOnTop(); // 【自愈护栏】面板移除后重挂把手保 z 序/输入路由（ECARX 实测点击失效对策）
             Diag.bp("H-CAM.拖手切换", "悬浮窗 → 隐藏");
         } else {
             attachPanelIfRemoved();
             panelState = STATE_EXPANDED;
             resumeVideoIfPaused();
-            // 【4B-3 修复】展开位强制贴边（与 doExpand snap 一致）：DOCKED 态 floatingParams.x
-            // 为负坐标贴边值，直接 attach 会"切换不出来"（2026-12-11 真车机用户实证）
-            floatingParams.x = (dockSide == SIDE_LEFT) ? 0
-                    : Math.max(screenW - floatingParams.width, 0);
+            // 【4B-3 修复】展开位强制贴边 + 让开把手条（几何隔离：面板永不覆盖把手→点击必达）
+            floatingParams.x = (dockSide == SIDE_LEFT)
+                    ? tabWpx
+                    : Math.max(screenW - floatingParams.width - tabWpx, tabWpx);
             try {
                 wm.updateViewLayout(floatingPanel, floatingParams);
             } catch (Exception ignored) {
             }
-            Diag.bp("H-CAM.拖手切换", "悬浮窗 → 显示（贴边展开位）");
+            ensureTabOnTop();
+            Diag.bp("H-CAM.拖手切换", "悬浮窗 → 显示（贴边展开位，让开把手）");
         }
     }
 
@@ -1065,7 +1102,11 @@ public class FloatService extends Service {
             return;
         }
         tabParams.x = (side == SIDE_LEFT) ? 0 : screenW - tabParams.width;
-        tabParams.y = (getResources().getDisplayMetrics().heightPixels - tabParams.height) / 2;
+        // 【4B-3 交互】拖动换位持久化：prefs tabY 优先（缺省居中）
+        int savedTabY = prefs.getInt("tabY", Integer.MIN_VALUE);
+        tabParams.y = (savedTabY != Integer.MIN_VALUE)
+                ? clampInt(savedTabY, 96, getResources().getDisplayMetrics().heightPixels - tabParams.height - 140)
+                : (getResources().getDisplayMetrics().heightPixels - tabParams.height) / 2;
         try {
             if (tabView.getParent() == null) {
                 wm.addView(tabView, tabParams);
@@ -2037,6 +2078,12 @@ public class FloatService extends Service {
                 Diag.bp("H-CAM.延迟门快照", g == null ? "gate=null（无活动解码会话）"
                         : "budget=" + g.getBudgetMs() + "ms dropped=" + g.getDroppedCount()
                         + " lastAge=" + g.getLastAgeMs() + "ms maxAge=" + g.getMaxAgeMs() + "ms");
+                return;
+            }
+            // ──【4B-0 诊断】tab=程序化触发把手点击处理（与物理点击同一 handler，闪退/无效分流定位）──
+            if ("tab".equals(cmd)) {
+                Diag.bp("H-CAM.诊断触发", "CMD:tab → togglePanelVisibility()（模拟把手点击）");
+                togglePanelVisibility();
                 return;
             }
             // ──【方案B 对照实验 2026-12-10】goWatchdog 整轮暂停开关（丢包源定性，专家拍板）──
