@@ -552,7 +552,7 @@ public class FloatService extends Service {
         TextView drag = new TextView(this);
         drag.setText("≡"); // 拖动手柄（栏宽预算：9 项 ≈403px < 面板 432px，多字符会溢出截断）
         drag.setTextColor(Color.WHITE);
-        drag.setTextSize(14f);
+        drag.setTextSize(16f);
         drag.setPadding(8, 8, 8, 8);
         drag.setOnTouchListener(dragListener());
         bar.addView(drag);
@@ -601,7 +601,7 @@ public class FloatService extends Service {
                 LinearLayout.LayoutParams.WRAP_CONTENT, LinearLayout.LayoutParams.MATCH_PARENT));
         floatingPanel.addView(barScroll, new LinearLayout.LayoutParams(
                 LinearLayout.LayoutParams.MATCH_PARENT,
-                (int) (40 * getResources().getDisplayMetrics().density)));
+                (int) (48 * getResources().getDisplayMetrics().density)));
 
         floatingSurfaceView = new AspectRatioSurfaceView(this);
         floatingSurfaceView.getHolder().addCallback(new SurfaceHolder.Callback() {
@@ -628,8 +628,8 @@ public class FloatService extends Service {
 
         floatingStatus = new TextView(this);
         floatingStatus.setTextColor(Color.rgb(0, 200, 0));
-        floatingStatus.setTextSize(16f);
-        floatingStatus.setMinHeight((int) (36 * getResources().getDisplayMetrics().density));
+        floatingStatus.setTextSize(18f);
+        floatingStatus.setMinHeight((int) (44 * getResources().getDisplayMetrics().density));
         floatingStatus.setPadding(8, 4, 8, 4);
         floatingPanel.addView(floatingStatus, new LinearLayout.LayoutParams(
                 LinearLayout.LayoutParams.MATCH_PARENT, LinearLayout.LayoutParams.WRAP_CONTENT));
@@ -686,7 +686,7 @@ public class FloatService extends Service {
         TextView b = new TextView(this);
         b.setText(text);
         b.setTextColor(Color.rgb(255, 200, 100));
-        b.setTextSize(14f);
+        b.setTextSize(16f);
         b.setPadding(8, 8, 8, 8); // 栏宽预算：9 项 ≈403px < 面板 432px（60% 屏宽），溢出会截断按钮
         b.setOnClickListener(l);
         return b;
@@ -846,9 +846,17 @@ public class FloatService extends Service {
             Diag.bp("H-CAM.拖手切换", "悬浮窗 → 隐藏");
         } else {
             attachPanelIfRemoved();
-            panelState = STATE_EXPANDED; // 直接按上次位置即时显示（免滑入动画/贴边吸附）
+            panelState = STATE_EXPANDED;
             resumeVideoIfPaused();
-            Diag.bp("H-CAM.拖手切换", "悬浮窗 → 显示（即时）");
+            // 【4B-3 修复】展开位强制贴边（与 doExpand snap 一致）：DOCKED 态 floatingParams.x
+            // 为负坐标贴边值，直接 attach 会"切换不出来"（2026-12-11 真车机用户实证）
+            floatingParams.x = (dockSide == SIDE_LEFT) ? 0
+                    : Math.max(screenW - floatingParams.width, 0);
+            try {
+                wm.updateViewLayout(floatingPanel, floatingParams);
+            } catch (Exception ignored) {
+            }
+            Diag.bp("H-CAM.拖手切换", "悬浮窗 → 显示（贴边展开位）");
         }
     }
 
