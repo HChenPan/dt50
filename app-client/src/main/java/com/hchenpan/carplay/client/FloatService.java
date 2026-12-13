@@ -940,6 +940,14 @@ public class FloatService extends Service {
                     Diag.bp("H-CAM.拖手切换", "updateViewLayout 失败: " + e);
                 }
             }
+            // 【用户需求 2026-12-14】全屏 → 悬浮窗：面板亮出后把全屏 Activity 退后台，
+            // 两条显示子路径（原位展开/重挂载）统一覆盖——"全屏"按钮的进全屏走 doDock
+            //（面板 attached 贴边）+ startActivity，退出时命中 attached 分支，必须在此
+            // 统一处理。原缺陷：把手统一手势重构后 moveBackIfUp 无人调用成死代码——
+            // 面板悬浮于冻结的全屏画面之上。顺序=先挂面板再退 Activity：Activity 的
+            // surfaceDestroyed → setRenderTarget(null) → bestSurfaceOrNull 回落面板面，
+            // 无渲染空窗；live==null（非全屏）时内部 no-op
+            SimpleReceiverActivity.moveBackIfUp();
             ensureTabOnTop();
             Diag.bp("H-CAM.拖手切换", "悬浮窗 → 显示（贴边展开位，让开把手）");
         }
