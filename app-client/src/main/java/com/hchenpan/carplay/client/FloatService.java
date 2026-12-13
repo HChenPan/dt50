@@ -89,12 +89,13 @@ public class FloatService extends Service {
     // ── 贴边交互状态机（doc/03：NONE 无窗口 / EXPANDED 展开 / ANIMATING 动画中 / DOCKED 贴边把手）──
     private static final int STATE_NONE = 0, STATE_EXPANDED = 1, STATE_ANIMATING = 2, STATE_DOCKED = 3;
     private static final int SIDE_LEFT = 0, SIDE_RIGHT = 1;
-    private static final int TAB_W_DP = 24, TAB_H_DP = 96, EDGE_SNAP_DP = 48, TAB_DIM_DELAY_MS = 3000;
+    private static final int TAB_W_DP = 32, TAB_H_DP = 120, EDGE_SNAP_DP = 48, TAB_DIM_DELAY_MS = 3000; // 【4B-3】加大触控面（用户实测选中率低）
     private int panelState = STATE_NONE;
     // 【4B-2 交互】悬浮窗宽度（= screenW × panelWidthRatio，比例锁定由 AspectRatioSurfaceView
     // 保证；拖拽边角连续调整，prefs 持久化跨重启）+ 全局唯一把手（悬浮窗/全屏两模式常驻）
     private float panelWidthRatio = 0.6f; // 默认 0.6 = 历史行为
     private volatile boolean panelDetached; // 全屏模式：面板窗口已真移除（多屏防泄漏，2026-12-11 用户裁定）
+    private long lastPanelLayoutMs; // 【4B-3 卡顿修复】拖动/缩放窗口重排节流（拖动 30ms、缩放 40ms，UP 终提交）
     private int dockSide = SIDE_RIGHT;
     /** dock 时暂停了推流（0xF4）标记：仅"贴边且无全屏活动"时为 true */
     private boolean videoPausedByDock;
@@ -600,7 +601,7 @@ public class FloatService extends Service {
                 LinearLayout.LayoutParams.WRAP_CONTENT, LinearLayout.LayoutParams.MATCH_PARENT));
         floatingPanel.addView(barScroll, new LinearLayout.LayoutParams(
                 LinearLayout.LayoutParams.MATCH_PARENT,
-                (int) (34 * getResources().getDisplayMetrics().density)));
+                (int) (40 * getResources().getDisplayMetrics().density)));
 
         floatingSurfaceView = new AspectRatioSurfaceView(this);
         floatingSurfaceView.getHolder().addCallback(new SurfaceHolder.Callback() {
@@ -628,6 +629,8 @@ public class FloatService extends Service {
         floatingStatus = new TextView(this);
         floatingStatus.setTextColor(Color.rgb(0, 200, 0));
         floatingStatus.setTextSize(16f);
+        floatingStatus.setMinHeight((int) (36 * getResources().getDisplayMetrics().density));
+        floatingStatus.setPadding(8, 4, 8, 4);
         floatingPanel.addView(floatingStatus, new LinearLayout.LayoutParams(
                 LinearLayout.LayoutParams.MATCH_PARENT, LinearLayout.LayoutParams.WRAP_CONTENT));
 
@@ -654,7 +657,7 @@ public class FloatService extends Service {
         int density = (int) getResources().getDisplayMetrics().density;
         tabView = new View(this);
         tabView.setBackground(tabBg(0xCC2E7D32));
-        tabView.setOnClickListener(v -> toggleFloatFullscreen());
+        tabView.setOnClickListener(v -> togglePanelVisibility());
         tabView.setOnTouchListener((v, e) -> {
             if (e.getActionMasked() == MotionEvent.ACTION_DOWN) {
                 // 触摸即恢复亮度并重置变暗计时（返回 false 不消费，CLICK 仍触发）
@@ -750,10 +753,24 @@ public class FloatService extends Service {
                                 0, screenW - floatingPanel.getWidth());
                         floatingParams.y = clampInt(startY + (int) (e.getRawY() - downRawY),
                                 0, sh - floatingPanel.getHeight());
-                        wm.updateViewLayout(floatingPanel, floatingParams);
+                        // 【4B-3 卡顿修复】MOVE 事件 ~60-120Hz，每次都 updateViewLayout（含
+                        // SurfaceView 的窗口重排）在真车机负载下卡顿 → 帧节流 30ms + UP 终提交
+                        long nowMs = android.os.SystemClock.elapsedRealtime();
+                        if (nowMs - lastPanelLayoutMs >= 30) {
+                            lastPanelLayoutMs = nowMs;
+                            try {
+                                wm.updateViewLayout(floatingPanel, floatingParams);
+                            } catch (Exception ignored) {
+                            }
+                        }
                         return true;
                     case MotionEvent.ACTION_UP:
                         if (panelState == STATE_EXPANDED) {
+                            // 拖动终提交（节流期间最后一次 MOVE 可能未落）——UP 必落最终位置
+                            try {
+                                wm.updateViewLayout(floatingPanel, floatingParams);
+                            } catch (Exception ignored) {
+                            }
                             // doc/03 吸附判定：释放时窗口中心距左右边缘 <48dp → 吸附；否则仅记忆位置
                             int snap = (int) (EDGE_SNAP_DP * getResources().getDisplayMetrics().density);
                             int cx = floatingParams.x + floatingParams.width / 2;
@@ -816,30 +833,22 @@ public class FloatService extends Service {
 
     /** 展开（doc/03 expand）：把手移除 → 面板滑入（surface 恒活，仅解除触控屏蔽）→ 渲染目标重指向 → 恢复推流。 */
     /**
-     * 【4B-2 交互】固定拖手切换（悬浮窗↔全屏）：面板展开态 → 真移除面板窗口+拉起全屏
-     * Activity（把手由 Activity 内边缘条承担）；全屏态 → 面板重新挂载+全屏退后台。
+     * 【4B-3 交互用户裁定】固定拖手 = 悬浮窗<b>显示/隐藏</b>纯切换（不含全屏——全屏经面板
+     * "全屏"按钮）：隐藏态（真移除）→ 重新挂载+即时展开（无滑入动画，响应灵敏）；
+     * 展开态 → 真移除隐藏（多屏防泄漏）。渲染面随 surface 挂/销自然切换。
      */
-    private void toggleFloatFullscreen() {
+    private void togglePanelVisibility() {
         if (panelState == STATE_ANIMATING) {
             return; // 动画中防抖
         }
         if (panelState == STATE_EXPANDED) {
-            Surface a = activitySurface;
-            if (a != null && a.isValid()) {
-                switchRenderSurface(a); // 切渲染面（内部自动真移除面板窗口）
-            } else {
-                detachPanelForFullscreen(); // 首次进入（无 Activity surface）：直接移除面板
-            }
-            Intent i = new Intent(this, SimpleReceiverActivity.class);
-            i.addFlags(Intent.FLAG_ACTIVITY_NEW_TASK | Intent.FLAG_ACTIVITY_SINGLE_TOP);
-            startActivity(i);
-            Diag.bp("H-CAM.拖手切换", "悬浮窗 → 全屏");
+            detachPanelForFullscreen(); // 真移除隐藏（多屏防泄漏）；把手常驻
+            Diag.bp("H-CAM.拖手切换", "悬浮窗 → 隐藏");
         } else {
             attachPanelIfRemoved();
-            doExpand();
-            showTab(dockSide);
-            SimpleReceiverActivity.moveBackIfUp(); // 全屏退后台（悬浮窗浮于桌面）
-            Diag.bp("H-CAM.拖手切换", "全屏/隐藏 → 悬浮窗");
+            panelState = STATE_EXPANDED; // 直接按上次位置即时显示（免滑入动画/贴边吸附）
+            resumeVideoIfPaused();
+            Diag.bp("H-CAM.拖手切换", "悬浮窗 → 显示（即时）");
         }
     }
 
@@ -908,13 +917,24 @@ public class FloatService extends Service {
                     newW = clampInt(newW, (int) (screenW * 0.3f), screenW - floatingParams.x);
                     if (newW != floatingParams.width) {
                         floatingParams.width = newW;
-                        try {
-                            wm.updateViewLayout(floatingPanel, floatingParams);
-                        } catch (Exception ignored) {
+                        // 【4B-3 卡顿修复】宽度变化触发 SurfaceView 重测量+窗口重排（含解码
+                        // Surface 调整）——真车机负载下逐事件重排卡顿 → 帧节流 40ms + UP 终提交
+                        long nowMs = android.os.SystemClock.elapsedRealtime();
+                        if (nowMs - lastPanelLayoutMs >= 40) {
+                            lastPanelLayoutMs = nowMs;
+                            try {
+                                wm.updateViewLayout(floatingPanel, floatingParams);
+                            } catch (Exception ignored) {
+                            }
                         }
                     }
                     return true;
                 case MotionEvent.ACTION_UP:
+                    // 终提交（节流期间最后一次宽度必落）再持久化
+                    try {
+                        wm.updateViewLayout(floatingPanel, floatingParams);
+                    } catch (Exception ignored) {
+                    }
                     panelWidthRatio = (float) floatingParams.width / screenW;
                     prefs.edit().putFloat("panelWidthRatio", panelWidthRatio).apply();
                     Diag.bp("H-CAM.面板缩放", "宽=" + floatingParams.width + "px（"
