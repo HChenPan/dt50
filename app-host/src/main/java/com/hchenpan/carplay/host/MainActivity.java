@@ -130,14 +130,19 @@ public class MainActivity extends Activity {
         root.addView(guideBox);
 
         ipInput = mkInput("手机 IP（无线调试页/配对弹框相同）", InputType.TYPE_CLASS_PHONE);
+        ipInput.setVisibility(View.GONE); // 【4B-3 交互】默认隐藏：FSM 自动化后仅配对引导时按"配对"显示
         root.addView(ipInput);
         connPort = mkInput("连接端口（无线调试主页）", InputType.TYPE_CLASS_NUMBER);
+        connPort.setVisibility(View.GONE); // 自动化后无手动场景，永久隐藏（prefs 同步保留）
         root.addView(connPort);
         pairPort = mkInput("配对端口（配对码弹框）", InputType.TYPE_CLASS_NUMBER);
+        pairPort.setVisibility(View.GONE);
         root.addView(pairPort);
         codeInput = mkInput("6 位配对码（弹框打开期间有效）", InputType.TYPE_CLASS_NUMBER);
+        codeInput.setVisibility(View.GONE);
         root.addView(codeInput);
         receiverIp = mkInput("接收端 IP（server 出站目标）", InputType.TYPE_CLASS_PHONE);
+        receiverIp.setVisibility(View.GONE); // FSM 自动取 GO IP，永久隐藏
         root.addView(receiverIp);
 
         // 输入即持久化（HostService 从 prefs 读取，单一数据源）
@@ -148,13 +153,16 @@ public class MainActivity extends Activity {
 
         LinearLayout row = new LinearLayout(this);
         row.setOrientation(LinearLayout.HORIZONTAL);
-        row.addView(mkButton("配对", v -> pairExecutor.execute(() -> {
-            try {
-                stepPair();
-            } catch (Exception e) {
-                log("✗ 配对异常: " + e);
-            }
-        })));
+        // 【4B-3 交互】"配对"改为配对输入框显隐切换（FSM 自动化后仅首装/换机需要）；
+        // 码满 6 位自动触发配对（零点击闭环）；自连/拉起/自动模式已被 FSM 接管——
+        // 从界面移除（HostService 公开方法保留，CMD 通道照常）
+        row.addView(mkButton("配对", v -> {
+            boolean show = pairPort.getVisibility() == View.GONE;
+            ipInput.setVisibility(show ? View.VISIBLE : View.GONE);
+            pairPort.setVisibility(show ? View.VISIBLE : View.GONE);
+            codeInput.setVisibility(show ? View.VISIBLE : View.GONE);
+            log(show ? "配对输入已显示（打开无线调试弹框后输入 6 位码，自动发起）" : "配对输入已隐藏");
+        }));
         // 【doc/34-P2 2026-12-09】码满 6 位自动触发配对——用户输完即发起，零点击闭环
         codeInput.addTextChangedListener(new android.text.TextWatcher() {
             @Override public void beforeTextChanged(CharSequence s, int a, int b, int c) {}
@@ -172,18 +180,8 @@ public class MainActivity extends Activity {
                 }
             }
         });
-        row.addView(mkButton("自连", v -> HostService.connect()));
+        row.addView(mkButton("停止", v -> HostService.stop()));
         root.addView(row);
-        LinearLayout row2 = new LinearLayout(this);
-        row2.setOrientation(LinearLayout.HORIZONTAL);
-        row2.addView(mkButton("拉起", v -> HostService.launch()));
-        row2.addView(mkButton("停止", v -> HostService.stop()));
-        root.addView(row2);
-        LinearLayout row3 = new LinearLayout(this);
-        row3.setOrientation(LinearLayout.HORIZONTAL);
-        row3.addView(mkButton("自动模式", v -> HostService.startAuto()));
-        row3.addView(mkButton("停止自动", v -> HostService.stopAuto()));
-        root.addView(row3);
 
         ScrollView scroll = new ScrollView(this);
         logView = new TextView(this);
@@ -267,6 +265,10 @@ public class MainActivity extends Activity {
             }
             if (code != null) {
                 codeInput.setText(code);
+                // 【4B-3 交互】配对注入到达 = 需要配对 → 自动显示配对输入框
+                ipInput.setVisibility(View.VISIBLE);
+                pairPort.setVisibility(View.VISIBLE);
+                codeInput.setVisibility(View.VISIBLE);
             }
             if (rip != null) {
                 receiverIp.setText(rip);

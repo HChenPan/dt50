@@ -551,7 +551,7 @@ public class FloatService extends Service {
         TextView drag = new TextView(this);
         drag.setText("≡"); // 拖动手柄（栏宽预算：9 项 ≈403px < 面板 432px，多字符会溢出截断）
         drag.setTextColor(Color.WHITE);
-        drag.setTextSize(12f);
+        drag.setTextSize(14f);
         drag.setPadding(8, 8, 8, 8);
         drag.setOnTouchListener(dragListener());
         bar.addView(drag);
@@ -600,7 +600,7 @@ public class FloatService extends Service {
                 LinearLayout.LayoutParams.WRAP_CONTENT, LinearLayout.LayoutParams.MATCH_PARENT));
         floatingPanel.addView(barScroll, new LinearLayout.LayoutParams(
                 LinearLayout.LayoutParams.MATCH_PARENT,
-                (int) (28 * getResources().getDisplayMetrics().density)));
+                (int) (34 * getResources().getDisplayMetrics().density)));
 
         floatingSurfaceView = new AspectRatioSurfaceView(this);
         floatingSurfaceView.getHolder().addCallback(new SurfaceHolder.Callback() {
@@ -627,7 +627,7 @@ public class FloatService extends Service {
 
         floatingStatus = new TextView(this);
         floatingStatus.setTextColor(Color.rgb(0, 200, 0));
-        floatingStatus.setTextSize(10f);
+        floatingStatus.setTextSize(16f);
         floatingPanel.addView(floatingStatus, new LinearLayout.LayoutParams(
                 LinearLayout.LayoutParams.MATCH_PARENT, LinearLayout.LayoutParams.WRAP_CONTENT));
 
@@ -683,7 +683,7 @@ public class FloatService extends Service {
         TextView b = new TextView(this);
         b.setText(text);
         b.setTextColor(Color.rgb(255, 200, 100));
-        b.setTextSize(12f);
+        b.setTextSize(14f);
         b.setPadding(8, 8, 8, 8); // 栏宽预算：9 项 ≈403px < 面板 432px（60% 屏宽），溢出会截断按钮
         b.setOnClickListener(l);
         return b;
