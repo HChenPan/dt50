@@ -908,12 +908,26 @@ public class FloatService extends Service {
             floatingParams.x = (dockSide == SIDE_LEFT)
                     ? tabWpx
                     : Math.max(screenW - floatingParams.width - tabWpx, tabWpx);
+            clearPanelTouchThrough(); // 【穿透 bug 根治】dock 置位的穿透标志必须在此清除
             try {
                 wm.updateViewLayout(floatingPanel, floatingParams);
             } catch (Exception ignored) {
             }
             ensureTabOnTop();
             Diag.bp("H-CAM.拖手切换", "悬浮窗 → 显示（贴边展开位，让开把手）");
+        }
+    }
+
+    /**
+     * 【穿透 bug 根治 2026-12-14】恢复面板触控：doDock 收起时置位 FLAG_NOT_TOUCHABLE
+     * （面板触控让给把手/下层应用），所有"面板重新可见"的路径必须统一清除——
+     * 原缺陷：togglePanelVisibility 显示分支不清除 → 收起后点把手展开，面板可见但
+     * 触控全部穿透到下层应用（系统桌面响应滑动，用户实测）。
+     */
+    private void clearPanelTouchThrough() {
+        if ((floatingParams.flags & WindowManager.LayoutParams.FLAG_NOT_TOUCHABLE) != 0) {
+            floatingParams.flags &= ~WindowManager.LayoutParams.FLAG_NOT_TOUCHABLE;
+            Diag.bp("H-CAM.触控恢复", "清除 dock 残留 FLAG_NOT_TOUCHABLE（穿透根治）");
         }
     }
 
@@ -941,6 +955,7 @@ public class FloatService extends Service {
     private void attachPanelIfRemoved() {
         if (panelDetached && floatingPanel != null) {
             try {
+                clearPanelTouchThrough(); // 残留穿透标志随挂载清除（可见即可触控）
                 wm.addView(floatingPanel, floatingParams);
                 panelDetached = false;
                 panelState = STATE_DOCKED;
@@ -1038,11 +1053,11 @@ public class FloatService extends Service {
             floatingParams.x = restX; // NONE：直接落在屏内贴边位
         }
         clog("面板展开开始（" + dockSide + "）");
+        clearPanelTouchThrough(); // 展开即恢复触控（addView/updateViewLayout 两分支统一前置清除）
         try {
             if (floatingPanel.getParent() == null) {
                 wm.addView(floatingPanel, floatingParams);
             } else {
-                floatingParams.flags &= ~WindowManager.LayoutParams.FLAG_NOT_TOUCHABLE;
                 wm.updateViewLayout(floatingPanel, floatingParams);
             }
         } catch (Exception e) {
