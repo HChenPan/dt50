@@ -772,6 +772,29 @@ public class HostService extends Service {
                         }
                         Diag.bp("DIRECT.链", "固化成功（tcpip:5555 驻留）→ 5555 活，走 SHELL 通道");
                     }
+                    // 【小米17 实测 2026-12-14】suggestion autojoin 可能已完成关联——
+                    // wlan0 已在目标 GO 上时 SHELL connect 冗余（且 Android 17 上
+                    // `cmd wifi connect-network` 受理异常空消息→整链误判失败死循环）
+                    // → 直接入流（P2P_READY），SHELL/Native 兜底仅在未连接时走
+                    try {
+                        android.net.wifi.WifiManager wmConn =
+                                (android.net.wifi.WifiManager) getSystemService(Context.WIFI_SERVICE);
+                        android.net.wifi.WifiInfo wi =
+                                wmConn != null ? wmConn.getConnectionInfo() : null;
+                        String ssid = wi == null ? null : wi.getSSID();
+                        String curIp = readWlan0Ipv4Safe();
+                        if (ssid != null && ssid.contains("DIRECT-AC-8155")
+                                && !"?" .equals(curIp)) {
+                            Diag.bp("DIRECT.已入网", "wlan0=" + curIp + " @" + ssid
+                                    + " 且 5555 已固化 → 直接 P2P_READY（跳过 SHELL/Native）");
+                            String goIp = fsmLastGoIp != null ? fsmLastGoIp
+                                    : prefs.getString("lastGoIp", null);
+                            fsm.postEvent(HostStateMachine.EventType.P2P_READY, goIp);
+                            return;
+                        }
+                    } catch (Exception e) {
+                        Diag.bp("DIRECT.已入网", "检查异常（忽略）: " + e);
+                    }
                     // 【doc/27 §六-2 2026-12-08】ShellWifiConnector 优先（5555 shell 可用时）：
                     // cmd wifi connect-network STA 直连车机 GO——绕开 MTK WifiP2pManager
                     // 发现盲区/持久群死锁/伪 MAC 过滤（doc/25 现象 B），实测 5G GO
