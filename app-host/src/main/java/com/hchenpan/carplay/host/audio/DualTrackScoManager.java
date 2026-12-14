@@ -214,8 +214,12 @@ public final class DualTrackScoManager {
                 control.post(() -> onScoBroadcastState(s));
             }
         };
-        context.registerReceiver(scoReceiver,
-                new IntentFilter(AudioManager.ACTION_SCO_AUDIO_STATE_UPDATED));
+        IntentFilter scoFilter = new IntentFilter(AudioManager.ACTION_SCO_AUDIO_STATE_UPDATED);
+        if (android.os.Build.VERSION.SDK_INT >= 33) {
+            context.registerReceiver(scoReceiver, scoFilter, Context.RECEIVER_NOT_EXPORTED);
+        } else {
+            context.registerReceiver(scoReceiver, scoFilter);
+        }
         audioManager.startBluetoothSco();
         Diag.bp("H-SCO.API30轨道", "setMode(IN_COMMUNICATION)+startBluetoothSco 已发，死等广播 CONNECTED");
     }

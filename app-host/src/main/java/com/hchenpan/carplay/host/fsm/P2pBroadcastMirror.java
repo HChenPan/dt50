@@ -21,9 +21,9 @@ import com.hchenpan.carplay.host.adb.Diag;
 public final class P2pBroadcastMirror {
     private static final String A_STATE = "android.net.wifi.p2p.STATE_CHANGED";
     private static final String A_PEERS = "android.net.wifi.p2p.PEERS_CHANGED";
-    private static final String A_CONNECTION = "android.net.wifi.p2p.CONNECTION_CHANGED";
+    private static final String A_CONNECTION = "android.net.wifi.p2p.CONNECTION_STATE_CHANGE"; // AOSP 真名（原 CONNECTION_CHANGED 为自造串，永远收不到+连累 filter 失去系统广播豁免）
     private static final String A_THIS_DEVICE = "android.net.wifi.p2p.THIS_DEVICE_CHANGED";
-    private static final String A_DISCOVERY = "android.net.wifi.p2p.DISCOVERY_STATE_CHANGE";
+    private static final String A_DISCOVERY = "android.net.wifi.p2p.DISCOVERY_STATE_CHANGED"; // AOSP 真名（原 DISCOVERY_STATE_CHANGE 少 D）
 
     private P2pBroadcastMirror() {}
 
@@ -34,7 +34,9 @@ public final class P2pBroadcastMirror {
         f.addAction(A_CONNECTION);
         f.addAction(A_THIS_DEVICE);
         f.addAction(A_DISCOVERY);
-        ctx.getApplicationContext().registerReceiver(new BroadcastReceiver() {
+        // 【小米17 实测 2026-12-14】Android 14+ 非"纯受保护系统广播"的 filter 必须
+        // 显式声明导出性，否则 registerReceiver 直接 SecurityException（无法创建服务）
+        BroadcastReceiver mirror = new BroadcastReceiver() {
             @Override
             public void onReceive(Context c, Intent i) {
                 String a = i.getAction();
@@ -76,6 +78,13 @@ public final class P2pBroadcastMirror {
                         break;
                 }
             }
-        }, f);
+        };
+        if (android.os.Build.VERSION.SDK_INT >= 33) {
+            // 只收系统广播，不接收其他应用 → NOT_EXPORTED
+            ctx.getApplicationContext().registerReceiver(mirror, f,
+                    Context.RECEIVER_NOT_EXPORTED);
+        } else {
+            ctx.getApplicationContext().registerReceiver(mirror, f);
+        }
     }
 }

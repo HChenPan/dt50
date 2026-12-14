@@ -362,8 +362,13 @@ public final class PhoneP2pClient {
     /** v3 连接监视：CONNECTION_STATE_CHANGED 广播 → 群连接确认 → 轮询本机 IP 分配 → onReady */
     private void registerV3ConnectionWatch(String ssid, String passphrase, Listener l) {
         try {
-            context.registerReceiver(v3ConnReceiver, new android.content.IntentFilter(
-                    P2P_CONN_STATE_ACTION));
+            android.content.IntentFilter vf = new android.content.IntentFilter(
+                    P2P_CONN_STATE_ACTION);
+            if (android.os.Build.VERSION.SDK_INT >= 33) {
+                context.registerReceiver(v3ConnReceiver, vf, Context.RECEIVER_NOT_EXPORTED);
+            } else {
+                context.registerReceiver(v3ConnReceiver, vf);
+            }
         } catch (Exception e) {
             Diag.event("p2p", "v3 广播注册失败: " + e);
             main.post(l::onUnavailable);

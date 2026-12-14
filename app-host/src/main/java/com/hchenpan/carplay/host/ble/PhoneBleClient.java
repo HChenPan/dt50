@@ -371,8 +371,14 @@ public final class PhoneBleClient {
         startScan(scanner);
         // 蓝牙开关状态监听（专家矩阵 6-②）：开关 ON 重建扫描实例（防句柄静默失效）
         try {
-            context.registerReceiver(btStateReceiver,
-                    new android.content.IntentFilter(BluetoothAdapter.ACTION_STATE_CHANGED));
+            android.content.IntentFilter btFilter =
+                    new android.content.IntentFilter(BluetoothAdapter.ACTION_STATE_CHANGED);
+            if (android.os.Build.VERSION.SDK_INT >= 33) {
+                context.registerReceiver(btStateReceiver, btFilter,
+                        Context.RECEIVER_NOT_EXPORTED);
+            } else {
+                context.registerReceiver(btStateReceiver, btFilter);
+            }
         } catch (Exception ignored) {
         }
         // 5s 未命中提示一次（doc/13 3.1：车端蓝牙关闭/GO 未就绪引导）
