@@ -658,6 +658,11 @@ public class FloatService extends Service {
         floatingParams.gravity = Gravity.TOP | Gravity.START;
         floatingParams.x = 24;
         floatingParams.y = 120;
+        // 【位置记忆 2026-12-14】服务启动恢复上次自由位置（无历史用默认 24,120）
+        if (prefs.contains("panelX")) {
+            floatingParams.x = prefs.getInt("panelX", floatingParams.x);
+            floatingParams.y = prefs.getInt("panelY", floatingParams.y);
+        }
 
         buildTabWindow();
         // 【4B-2 交互】固定拖手：屏幕边缘常驻（含全屏模式），点击切换 悬浮窗↔全屏
@@ -930,9 +935,12 @@ public class FloatService extends Service {
                 }
                 panelState = STATE_EXPANDED;
                 resumeVideoIfPaused();
-                floatingParams.x = (dockSide == SIDE_LEFT)
-                        ? tabWpx
-                        : Math.max(screenW - floatingParams.width - tabWpx, tabWpx);
+                // 【位置记忆 2026-12-14】隐藏→重开：恢复隐藏前的自由位置（拖动 UP /
+                // 隐藏时持久化的 panelX/panelY），不再强制贴边展开位；无历史则维持现值
+                if (prefs.contains("panelX")) {
+                    floatingParams.x = prefs.getInt("panelX", floatingParams.x);
+                    floatingParams.y = prefs.getInt("panelY", floatingParams.y);
+                }
                 clearPanelTouchThrough();
                 try {
                     wm.updateViewLayout(floatingPanel, floatingParams);
@@ -983,6 +991,10 @@ public class FloatService extends Service {
                 Diag.bp("H-CAM.面板移除失败", "removeView 异常: " + e);
             }
         }
+        // 【位置记忆 2026-12-14】隐藏前把面板当前真实位置写入自由位置记忆——
+        // 重开时恢复到隐藏前位置（原缺陷：show 分支强制贴边展开位，拖动位置被冲掉）
+        savedPanelX = floatingParams.x;
+        savedPanelY = floatingParams.y;
         panelDetached = true;
         panelState = STATE_DOCKED; // 语义 = 面板不可见
         savePanelPrefs();
