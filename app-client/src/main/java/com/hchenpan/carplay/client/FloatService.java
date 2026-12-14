@@ -173,6 +173,14 @@ public class FloatService extends Service {
         screenW = getResources().getDisplayMetrics().widthPixels;
         prefs = getSharedPreferences("floatui", MODE_PRIVATE);
         panelWidthRatio = prefs.getFloat("panelWidthRatio", 0.6f);
+        // 【用户需求 2026-12-14】悬浮窗宽度一次性翻倍迁移（高度不变）：旧持久化比例 ×2
+        //（钳 0.92 留把手条），标记防每次启动重复翻倍
+        if (!prefs.getBoolean("widthDoubled2", false)) {
+            panelWidthRatio = Math.min(panelWidthRatio * 2f, 0.92f);
+            prefs.edit().putFloat("panelWidthRatio", panelWidthRatio)
+                    .putBoolean("widthDoubled2", true).apply();
+            Diag.bp("H-CAM.宽度迁移", "panelWidthRatio ×2 → " + panelWidthRatio);
+        }
 
         if (!Settings.canDrawOverlays(this)) {
             // 【4B-0 实车修复】8155 Flyme Auto 无标准悬浮窗授权页 Activity——
@@ -562,10 +570,10 @@ public class FloatService extends Service {
         bar.setBackgroundColor(0x66000000);
 
         TextView drag = new TextView(this);
-        drag.setText("≡"); // 拖动手柄（栏宽预算：9 项 ≈403px < 面板 432px，多字符会溢出截断）
+        drag.setText("≡"); // 拖动手柄（文字放大一倍，用户实测 12-14）
         drag.setTextColor(Color.WHITE);
-        drag.setTextSize(16f);
-        drag.setPadding(8, 8, 8, 8);
+        drag.setTextSize(32f);
+        drag.setPadding(12, 8, 12, 8);
         drag.setOnTouchListener(dragListener());
         bar.addView(drag);
 
@@ -597,7 +605,7 @@ public class FloatService extends Service {
         TextView resizeGrip = new TextView(this);
         resizeGrip.setText("⟷");
         resizeGrip.setTextColor(Color.rgb(255, 200, 100));
-        resizeGrip.setTextSize(12f);
+        resizeGrip.setTextSize(24f);
         resizeGrip.setPadding(8, 8, 8, 8);
         resizeGrip.setOnTouchListener(panelResizeListener()); // 【4B-2 交互】拖拽连续调宽（比例锁定）
         bar.addView(resizeGrip);
@@ -613,7 +621,7 @@ public class FloatService extends Service {
                 LinearLayout.LayoutParams.WRAP_CONTENT, LinearLayout.LayoutParams.MATCH_PARENT));
         floatingPanel.addView(barScroll, new LinearLayout.LayoutParams(
                 LinearLayout.LayoutParams.MATCH_PARENT,
-                (int) (48 * getResources().getDisplayMetrics().density)));
+                (int) (72 * getResources().getDisplayMetrics().density)));
 
         floatingSurfaceView = new AspectRatioSurfaceView(this);
         floatingSurfaceView.getHolder().addCallback(new SurfaceHolder.Callback() {
@@ -640,9 +648,9 @@ public class FloatService extends Service {
 
         floatingStatus = new TextView(this);
         floatingStatus.setTextColor(Color.rgb(0, 200, 0));
-        floatingStatus.setTextSize(22f);
-        floatingStatus.setMinHeight((int) (56 * getResources().getDisplayMetrics().density));
-        floatingStatus.setPadding(8, 4, 8, 4);
+        floatingStatus.setTextSize(34f);
+        floatingStatus.setMinHeight((int) (76 * getResources().getDisplayMetrics().density));
+        floatingStatus.setPadding(12, 8, 12, 8);
         floatingPanel.addView(floatingStatus, new LinearLayout.LayoutParams(
                 LinearLayout.LayoutParams.MATCH_PARENT, LinearLayout.LayoutParams.WRAP_CONTENT));
 
@@ -741,8 +749,8 @@ public class FloatService extends Service {
         TextView b = new TextView(this);
         b.setText(text);
         b.setTextColor(Color.rgb(255, 200, 100));
-        b.setTextSize(16f);
-        b.setPadding(8, 8, 8, 8); // 栏宽预算：9 项 ≈403px < 面板 432px（60% 屏宽），溢出会截断按钮
+        b.setTextSize(32f); // 按钮文字放大一倍（用户实测 12-14）
+        b.setPadding(12, 8, 12, 8); // 溢出由 HorizontalScrollView 横向滚动兜底
         b.setOnClickListener(l);
         return b;
     }
